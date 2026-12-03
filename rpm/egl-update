@@ -1,0 +1,265 @@
+#!/bin/bash
+# Keeps a per-user copy of the newest Epic Games Launcher.
+#
+# Reads the .deb download link from https://launcher.epicgames.com/, follows
+# its redirect to learn the build version (Builds/EGLv2/<version>/Linux/...),
+# and when that is newer than both the packaged launcher and the current
+# per-user copy, downloads the .deb, checks it, and unpacks it into
+#
+#   ${XDG_DATA_HOME:-~/.local/share}/epicgameslauncher/egl/<version>/usr/...
+#
+# with egl/current pointing at it. The EpicGamesLauncher wrapper runs that
+# copy instead of /usr/bin/egl-bin while it is newer than the package. The
+# RPM's own files are never changed.
+#
+#   egl-update            check now unless checked in the last 6 hours
+#   egl-update --force    check now
+#   egl-update --remove   delete all per-user copies (back to the packaged one)
+#   egl-update --status   show versions
+#
+# EGL_UPDATE_DISABLE=1 turns the check off. Nothing identifying is sent: no
+# cookies and no trackingId, just plain requests with a generic user agent.
+
+set -o pipefail
+umask 022
+
+page_url=https://launcher.epicgames.com/
+pkg_dir=/usr/share/epic-games-launcher
+data=${XDG_DATA_HOME:-$HOME/.local/share}/epicgameslauncher/egl
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/epicgameslauncher/update
+logf=$cache/update.log
+interval=$((6 * 3600))
+ua='Mozilla/5.0 (X11; Linux x86_64)'
+
+mkdir -p "$cache" 2>/dev/null
+
+log() {
+    echo "egl-update: $*" >&2
+    echo "$(date -Is) $*" >> "$logf" 2>/dev/null
+}
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local bus="/run/user/$(id -u)/bus"
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    fi
+    timeout 5 notify-send -a "Epic Games Launcher" -i EpicGamesLauncher "$@" >/dev/null 2>&1 || true
+}
+
+# Numeric part of a launcher version: 0.126.0+gcd2ec5e -> 0.126.0
+num() { printf '%s\n' "${1%%+*}"; }
+
+# True when version $1 is newer than $2 (numeric part only).
+newer() {
+    local a b
+    a=$(num "$1"); b=$(num "${2:-0}")
+    [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -n1)" = "$a" ]
+}
+
+packaged_version() { cat "$pkg_dir/version" 2>/dev/null; }
+
+user_version() {
+    local t
+    t=$(readlink "$data/current" 2>/dev/null) || return 1
+    [ -x "$data/$t/usr/bin/EpicGamesLauncher" ] || return 1
+    printf '%s\n' "$t"
+}
+
+valid_version() {
+    case "$1" in
+        ''|.*|*[!A-Za-z0-9.+~_-]*) return 1 ;;
+    esac
+}
+
+case "$1" in
+    --status)
+        echo "packaged: $(packaged_version)"
+        echo "per-user: $(user_version || echo none)"
+        if v=$(user_version) && newer "$v" "$(packaged_version)"; then
+            echo "in use:   per-user $v ($data/$v)"
+        else
+            echo "in use:   packaged /usr/bin/egl-bin"
+        fi
+        exit 0 ;;
+    --remove)
+        exec 9> "$cache/lock" && flock 9
+        if [ -d "$data" ]; then
+            rm -rf -- "$data"
+            log "removed the per-user copies; the packaged launcher is used"
+        fi
+        exit 0 ;;
+    --force|'') ;;
+    *) echo "usage: egl-update [--force|--remove|--status]" >&2; exit 2 ;;
+esac
+
+[ -n "$EGL_UPDATE_DISABLE" ] && exit 0
+command -v curl >/dev/null 2>&1 || { log "curl is needed"; exit 1; }
+
+# One check at a time; a second caller just leaves.
+exec 9> "$cache/lock" || exit 1
+flock -n 9 || exit 0
+
+stamp=$cache/last-check
+if [ "$1" != --force ] && [ -f "$stamp" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$stamp") ))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$interval" ] && exit 0
+fi
+
+cur_pkg=$(packaged_version)
+cur_user=$(user_version)
+
+# A per-user copy that the package has caught up with is no longer used.
+if [ -d "$data" ] && ! newer "$cur_user" "$cur_pkg"; then
+    rm -rf -- "$data"
+    log "removed per-user copy ${cur_user:-(incomplete)}; the packaged $cur_pkg is as new"
+    cur_user=
+fi
+have=$cur_pkg
+newer "$cur_user" "$have" && have=$cur_user
+
+# The .deb link from the download page (the host may change; take what the
+# page says, as long as it is HTTPS on epicgames.com).
+html=$(curl -fsSL --compressed --max-time 30 -A "$ua" "$page_url") || {
+    log "could not load $page_url (no network?)"; exit 1; }
+link=$(printf '%s' "$html" | grep -oE 'https://[A-Za-z0-9.-]+\.epicgames\.com/[^"'"'"' <>]*EpicGamesLauncher-x86_64\.deb' | head -n1)
+link=${link//&amp;/&}
+if [ -z "$link" ]; then
+    link=$(printf '%s' "$html" | grep -oE 'https://[A-Za-z0-9.-]+\.epicgames\.com/[^"'"'"' <>]*x86_64[^"'"'"' <>]*\.deb' | head -n1)
+fi
+if [ -z "$link" ]; then
+    log "no .deb link found on $page_url; the page layout may have changed"
+    exit 1
+fi
+touch "$stamp"
+
+# Where the link redirects to, and what that file is.
+hdr=$(curl -fsSIL --max-time 30 -A "$ua" -o /dev/null -w '%{url_effective}\n' "$link") || {
+    log "could not reach $link"; exit 1; }
+final=$(printf '%s' "$hdr" | tail -n1)
+case "$final" in
+    https://*.epicgames.com/*) ;;
+    *) log "refusing download location $final (not HTTPS on epicgames.com)"; exit 1 ;;
+esac
+remote=$(printf '%s' "$final" | sed -nE 's|.*/Builds/[^/]+/([^/]+)/Linux/.*|\1|p' | sed 's/%2[Bb]/+/g')
+
+if [ -n "$remote" ]; then
+    valid_version "$remote" || { log "unexpected version '$remote' in $final"; exit 1; }
+    if ! newer "$remote" "$have"; then
+        log "up to date ($have; latest is $remote)"
+        exit 0
+    fi
+else
+    # The URL no longer carries the version: only download when the file has
+    # changed since the last one looked at, then read the version from it.
+    etag=$(curl -fsSIL --max-time 30 -A "$ua" "$link" | tr -d '\r' | awk 'tolower($1) == "etag:" { e = $2 } END { print e }')
+    if [ -n "$etag" ] && [ "$etag" = "$(cat "$cache/last-etag" 2>/dev/null)" ]; then
+        log "up to date ($have; download unchanged)"
+        exit 0
+    fi
+fi
+
+part=$cache/EpicGamesLauncher-x86_64.deb.part
+ver_of_part=$cache/part-url
+# A partial download of a different file is useless.
+if [ -f "$part" ] && [ "$(cat "$ver_of_part" 2>/dev/null)" != "$final" ]; then
+    rm -f "$part"
+fi
+printf '%s\n' "$final" > "$ver_of_part"
+
+log "downloading ${remote:-a new build} from $final"
+notify "Downloading Epic Games Launcher ${remote}" "It will be used the next time the launcher starts."
+code=$(curl -fL --retry 3 --connect-timeout 20 -sS -C - -A "$ua" -w '%{http_code}' -o "$part" "$final")
+rc=$?
+if [ $rc -ne 0 ] && [ "$code" != 416 ]; then
+    log "download broke off (curl exit $rc, HTTP $code); the next check resumes it"
+    exit 1
+fi
+
+# Check the package before using any of it.
+work=$(mktemp -d "$cache/.work.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+bad() {
+    log "$*; discarded the download"
+    rm -f "$part" "$ver_of_part"
+    notify "Epic Games Launcher update not installed" "$*"
+    exit 1
+}
+mkdir "$work/control" "$work/root"
+( cd "$work" && ar x "$part" ) 2>/dev/null || bad "download is not a .deb"
+[ "$(cat "$work/debian-binary" 2>/dev/null)" = 2.0 ] || bad "download is not a .deb"
+set -- "$work"/control.tar.*; [ -f "$1" ] || bad ".deb has no control archive"
+tar -xf "$1" -C "$work/control" --no-same-owner 2>/dev/null || bad "unreadable control archive"
+field() { sed -n "s/^$1: *//p" "$work/control/control" | head -n1; }
+[ "$(field Package)" = epic-games-launcher ] || bad "package is '$(field Package)', not epic-games-launcher"
+[ "$(field Architecture)" = amd64 ] || bad "package is for '$(field Architecture)', not amd64"
+debver=$(field Version)
+valid_version "$debver" || bad "unexpected package version '$debver'"
+[ -z "$remote" ] || [ "$debver" = "$remote" ] || bad "package says $debver, download location says $remote"
+if [ -z "$remote" ]; then
+    [ -n "$etag" ] && printf '%s\n' "$etag" > "$cache/last-etag"
+    if ! newer "$debver" "$have"; then
+        log "up to date ($have; download is $debver)"
+        rm -f "$part" "$ver_of_part"
+        exit 0
+    fi
+fi
+
+set -- "$work"/data.tar.*; [ -f "$1" ] || bad ".deb has no data archive"
+tar -xf "$1" -C "$work/root" --no-same-owner --no-same-permissions 2>/dev/null || bad "unreadable data archive"
+# Only files, directories and relative in-tree symlinks under usr/.
+# (-print -quit rather than "| grep -q", which pipefail would turn into a
+# false "nothing found" when grep exits early.)
+if [ -n "$(find "$work/root" -mindepth 1 ! -type f ! -type d ! -type l -print -quit)" ] ||
+   [ -n "$(find "$work/root" -mindepth 1 -maxdepth 1 ! -name usr -print -quit)" ] ||
+   [ -n "$(find "$work/root" -type l \( -lname '/*' -o -lname '*..*' \) -print -quit)" ]; then
+    bad "unexpected entries in the package"
+fi
+[ -f "$work/control/md5sums" ] || bad ".deb has no md5sums"
+( cd "$work/root" && md5sum -c --quiet --strict ../control/md5sums ) >/dev/null 2>&1 || bad "files do not match the package's md5sums"
+bin=$work/root/usr/bin/EpicGamesLauncher
+[ -f "$bin" ] || bad "package has no usr/bin/EpicGamesLauncher"
+chmod 0755 "$bin"
+
+# Every library it links against has to exist here (bundled ones come from
+# its own usr/lib/epic-games-launcher).
+missing=
+syslibs=$( { ldconfig -p 2>/dev/null || /usr/sbin/ldconfig -p 2>/dev/null; } | awk 'NR > 1 { print $1 }')
+if [ -z "$syslibs" ]; then
+    log "could not list system libraries (ldconfig); skipping the library check"
+elif command -v readelf >/dev/null 2>&1; then
+    for lib in $(readelf -d "$bin" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+        [ -e "$work/root/usr/lib/epic-games-launcher/$lib" ] && continue
+        grep -qxF "$lib" <<< "$syslibs" && continue
+        missing="$missing $lib"
+    done
+fi
+if [ -n "$missing" ]; then
+    log "$debver needs libraries this system does not have:$missing; keeping $have"
+    notify "Epic Games Launcher $debver not installed" "Missing libraries:$missing"
+    exit 1
+fi
+
+olddeps=$(cat "$pkg_dir/deb-depends" 2>/dev/null)
+newdeps=$(field Depends)
+if [ -n "$olddeps" ] && [ "$newdeps" != "$olddeps" ]; then
+    log "note: $debver declares Depends: $newdeps (packaged build: $olddeps)"
+fi
+
+# Move it into place, switch egl/current in one step, keep the previous copy.
+mkdir -p "$data" || exit 1
+rm -rf -- "${data:?}/$debver"
+mv "$work/root" "$data/$debver" || bad "could not install into $data"
+printf 'Package: epic-games-launcher\nVersion: %s\nSource: %s\nInstalled: %s\nDepends: %s\n' \
+    "$debver" "$final" "$(date -Is)" "$newdeps" > "$data/$debver/INFO"
+prev=$(readlink "$data/current" 2>/dev/null)
+ln -sfn "$debver" "$data/.current.new" && mv -T "$data/.current.new" "$data/current" || bad "could not switch to $debver"
+for d in "$data"/*; do
+    [ -L "$d" ] && continue        # egl/current
+    d=$(basename "$d")
+    [ "$d" = "$debver" ] || [ "$d" = "$prev" ] || rm -rf -- "${data:?}/$d"
+done
+rm -f "$part" "$ver_of_part"
+log "installed $debver in $data/$debver (packaged: $cur_pkg)"
+notify "Epic Games Launcher $debver is ready" "Restart the launcher to use it."
+exit 0

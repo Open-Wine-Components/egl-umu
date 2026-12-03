@@ -1,0 +1,135 @@
+#!/bin/bash
+# Makes sure a UMU-Proton or GE-Proton release is installed where umu looks
+# for named Proton builds (Steam's compatibilitytools.d), downloading it from
+# its GitHub release when it is not there.
+#
+#   umu-proton-fetch NAME     e.g. UMU-Proton-11.0-2e, GE-Proton11-16
+#
+# On success prints the directory name to use as PROTONPATH and exits 0.
+# Exits 1 when the build is not installed and could not be downloaded.
+# A build already in compatibilitytools.d is used as it is, whatever its
+# origin. Concurrent calls for the same build wait for each other.
+
+set -o pipefail
+
+tools="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/epicgameslauncher/proton"
+logf="$cache/fetch.log"
+
+name=$1
+case "$name" in
+    ''|*[!A-Za-z0-9._+-]*|.*) echo "umu-proton-fetch: bad build name '$name'" >&2; exit 1 ;;
+esac
+base=${name%-x86_64}
+
+mkdir -p "$cache" 2>/dev/null
+
+log() {
+    echo "umu-proton-fetch: $*" >&2
+    echo "$(date -Is) $*" >> "$logf" 2>/dev/null
+}
+
+# Desktop notification; the launcher may start games without the session
+# bus address, so fall back to the standard per-user bus socket.
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local bus="/run/user/$(id -u)/bus"
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    fi
+    timeout 5 notify-send -a "Epic Games Launcher" -i EpicGamesLauncher "$@" >/dev/null 2>&1 || true
+}
+
+# Prints the installed directory for the build, if there is one.
+installed() {
+    local d
+    for d in "$name" "$base" "$base-x86_64"; do
+        if [ -x "$tools/$d/proton" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+installed && exit 0
+
+case "$base" in
+    UMU-Proton-*) repo=Open-Wine-Components/umu-proton ;;
+    GE-Proton*)   repo=GloriousEggroll/proton-ge-custom ;;
+    *) log "$name is not installed in $tools and is not a UMU-Proton or GE-Proton release"; exit 1 ;;
+esac
+command -v curl >/dev/null 2>&1 || { log "curl is needed to download $base"; exit 1; }
+
+mkdir -p "$tools" "$cache" || exit 1
+
+# One download per build at a time; a second caller waits, then finds it.
+exec 9> "$cache/$base.lock" || exit 1
+flock 9
+installed && exit 0
+
+url="https://github.com/$repo/releases/download/$base"
+
+# Newer releases name their assets <name>-x86_64, older ones just <name>.
+stem=
+for s in "$base-x86_64" "$base"; do
+    if curl -fsSL --retry 3 --connect-timeout 20 -o "$cache/$s.sha512sum" "$url/$s.sha512sum" 2>/dev/null; then
+        stem=$s
+        break
+    fi
+    rm -f "$cache/$s.sha512sum"
+done
+if [ -z "$stem" ]; then
+    log "no release $base found at https://github.com/$repo/releases (or no network)"
+    exit 1
+fi
+want=$(awk 'NR == 1 { print $1 }' "$cache/$stem.sha512sum")
+case "$want" in
+    *[!0-9a-f]*|'') log "unreadable checksum file for $stem"; exit 1 ;;
+esac
+[ ${#want} -eq 128 ] || { log "unreadable checksum file for $stem"; exit 1; }
+
+part="$cache/$stem.tar.gz.part"
+log "downloading $url/$stem.tar.gz"
+notify "Downloading $base" "Games will start once it is installed."
+
+# -C - resumes an interrupted download. A partial file is kept when the
+# download breaks off, so the next attempt continues it; one that is already
+# complete makes the server answer 416 (range not satisfiable).
+code=$(curl -fL --retry 3 --connect-timeout 20 -sS -C - -w '%{http_code}' -o "$part" "$url/$stem.tar.gz")
+rc=$?
+if [ $rc -ne 0 ] && [ "$code" != 416 ]; then
+    log "download of $stem.tar.gz broke off (curl exit $rc, HTTP $code); the next attempt resumes it"
+    notify "Could not download $base" "See $logf"
+    exit 1
+fi
+have=$(sha512sum "$part" 2>/dev/null | awk '{ print $1 }')
+if [ "$have" != "$want" ]; then
+    rm -f "$part"
+    log "$stem.tar.gz did not match its SHA-512; discarded it"
+    notify "Could not download $base" "See $logf"
+    exit 1
+fi
+
+# Unpack next to the final location, then move it in place in one step.
+tmp=$(mktemp -d "$tools/.egl-unpack.XXXXXX") || exit 1
+trap 'rm -rf "$tmp"' EXIT
+if ! tar -xzf "$part" -C "$tmp" --no-same-owner; then
+    log "could not unpack $stem.tar.gz"
+    notify "Could not install $base" "See $logf"
+    exit 1
+fi
+top=$(ls -A "$tmp")
+if [ "$(printf '%s\n' "$top" | wc -l)" != 1 ] || [ ! -x "$tmp/$top/proton" ]; then
+    log "$stem.tar.gz does not contain a single Proton directory"
+    exit 1
+fi
+if [ -e "$tools/$top" ]; then
+    log "$tools/$top already exists but has no proton script; leaving it alone"
+    exit 1
+fi
+mv "$tmp/$top" "$tools/$top" || exit 1
+rm -f "$part" "$cache/$stem.sha512sum"
+log "installed $tools/$top"
+notify "$base is installed"
+echo "$top"

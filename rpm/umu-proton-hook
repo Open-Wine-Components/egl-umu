@@ -1,0 +1,191 @@
+#!/bin/bash
+# Sets a user up for running the Epic Games Launcher's Windows games with umu:
+#
+#  - copies the umu-launcher zipapp shipped with the package to
+#    ~/.local/share/epicgameslauncher/zipapp/ (the shim uses it when there is
+#    no /usr/bin/umu-run)
+#  - puts a stub runtime in place of the GE-Proton build the launcher wants
+#    (its pin from pin-cache.json, its built-in pin, or a GE-Proton
+#    EGL_PROTON_PIN), so the launcher finds it "installed" and does not
+#    download it: the stub is just the umu shim as `proton` plus the small
+#    metadata files, marked with .egl-umu-stub
+#  - installs the umu shim over the `proton` script of every Proton runtime
+#    the launcher did download, keeping the original as proton.ge-orig
+#
+#   umu-proton-hook            do this for what is there now, then exit
+#   umu-proton-hook --watch P  also keep doing it while process P (the
+#                              launcher) is alive, and start downloading the
+#                              umu Proton build (EGL_PROTON_PIN, default
+#                              @EGL_DEFAULT_PIN@; none when PROTONPATH is set)
+#                              in the background if it is missing
+#   umu-proton-hook --reclaim  replace runtimes the launcher downloaded with
+#                              stubs, freeing their space (~1.4 GB each)
+#
+# With EGL_UMU_DISABLE set no stubs are made and existing ones are removed,
+# so that the launcher downloads its real GE-Proton again.
+
+shim=${EGL_UMU_SHIM:-/usr/libexec/epic-games-launcher/umu-proton-shim}
+rt="${XDG_DATA_HOME:-$HOME/.local/share}/com.epicgames.eglv2/compat/runtime"
+zip_src=/usr/share/epic-games-launcher/zipapp
+fetch=/usr/libexec/epic-games-launcher/umu-proton-fetch
+default_pin=@EGL_DEFAULT_PIN@
+zip_dst="${XDG_DATA_HOME:-$HOME/.local/share}/epicgameslauncher/zipapp"
+builtin_pin_file=/usr/share/epic-games-launcher/proton-runtime-pin
+stub_mark=.egl-umu-stub
+
+# GE-Proton release names only; anything else is not a launcher runtime.
+runtime_name() {
+    case "$1" in
+        GE-Proton[0-9]*) case "$1" in *[!A-Za-z0-9._-]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# The runtime versions the launcher may ask for.
+wanted_runtimes() {
+    local exe=$1 v
+    # its current pin, as last fetched from Epic
+    v=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$rt/pin-cache.json" 2>/dev/null | head -n1)
+    runtime_name "$v" && echo "$v"
+    # its built-in pin (used when it has no pin from Epic)
+    if [ -n "$exe" ] && [ -r "$exe" ]; then
+        v=$(grep -aoE -m1 'proton-ge-custom/releases/download/GE-Proton[0-9A-Za-z.-]+/' "$exe" 2>/dev/null | head -n1 | cut -d/ -f4)
+    else
+        v=$(cat "$builtin_pin_file" 2>/dev/null)
+    fi
+    runtime_name "$v" && echo "$v"
+    # the launcher's own override, when it names a GE-Proton build
+    runtime_name "$EGL_PROTON_PIN" && echo "$EGL_PROTON_PIN"
+}
+
+# Creates the stub runtime $1 unless a runtime of that name exists.
+make_stub() {
+    local name=$1 tmp
+    [ -e "$rt/$name" ] && return 0
+    mkdir -p "$rt" || return 1
+    tmp=$(mktemp -d "$rt/.egl-stub.XXXXXX") || return 1
+    install -m 0755 "$shim" "$tmp/proton" &&
+    printf '%s %s\n' "$(date +%s)" "$name" > "$tmp/version" &&
+    printf '"manifest"\n{\n  "version" "2"\n  "commandline" "/proton %%verb%%"\n}\n' > "$tmp/toolmanifest.vdf" &&
+    printf '"compatibilitytools"\n{\n  "compat_tools"\n  {\n    "%s"\n    {\n      "install_path" "."\n      "display_name" "%s (umu)"\n      "from_oslist" "windows"\n      "to_oslist" "linux"\n    }\n  }\n}\n' "$name" "$name" > "$tmp/compatibilitytool.vdf" &&
+    printf 'Stub made by epic-games-launcher: games run through umu-run, so the\nlauncher does not need to download %s. Delete this directory (or set\nEGL_UMU_DISABLE=1) to let the launcher download the real build.\n' "$name" > "$tmp/$stub_mark" &&
+    chmod 0755 "$tmp" &&
+    mv -T "$tmp" "$rt/$name" 2>/dev/null && return 0
+    rm -rf -- "$tmp"
+    return 1
+}
+
+# Stubs for every runtime the launcher may want (or, with EGL_UMU_DISABLE,
+# none: the stubs go so that it downloads the real ones).
+sync_stubs() {
+    local d n
+    if [ -n "$EGL_UMU_DISABLE" ]; then
+        for d in "$rt"/*/; do
+            [ -f "$d$stub_mark" ] && rm -rf -- "${d%/}"
+        done
+        return 0
+    fi
+    for n in $(wanted_runtimes "$1" | sort -u); do
+        make_stub "$n"
+    done
+}
+
+# Installs the packaged zipapp, or replaces an installed one that differs
+# from it (a package update).
+install_zipapp() {
+    [ -r "$zip_src/umu-run" ] || return 0
+    if ! cmp -s "$zip_src/umu-run" "$zip_dst/umu-run" || [ ! -x "$zip_dst/umu-run" ]; then
+        mkdir -p "$zip_dst" &&
+            install -m 0755 "$zip_src/umu-run" "$zip_dst/umu-run.egl-new" &&
+            mv -f "$zip_dst/umu-run.egl-new" "$zip_dst/umu-run"
+    fi
+    # same layout as the upstream zipapp tarball
+    [ -e "$zip_dst/umu_run.py" ] || ln -s umu-run "$zip_dst/umu_run.py" 2>/dev/null
+    return 0
+}
+
+# Returns 0 when every runtime directory carries the shim, 1 when one is
+# still being unpacked (no finished `proton` script yet).
+patch_all() {
+    local d p s1 s2 pending=0
+    for d in "$rt"/*/; do
+        [ -d "$d" ] || continue
+        p="${d}proton"
+        if [ ! -f "$p" ] || [ ! -x "$p" ]; then pending=1; continue; fi
+        cmp -s "$shim" "$p" && continue
+        # make sure the launcher is not still writing the file
+        s1=$(stat -c %s "$p" 2>/dev/null); sleep 0.1; s2=$(stat -c %s "$p" 2>/dev/null)
+        if [ -z "$s1" ] || [ "$s1" != "$s2" ] || [ "$s1" = 0 ]; then pending=1; continue; fi
+        if ! grep -q 'egl-umu-shim' "$p"; then
+            mv -f "$p" "${d}proton.ge-orig" || continue      # stock script
+        fi
+        install -m 0755 "$shim" "${d}proton.egl-new" && mv -f "${d}proton.egl-new" "$p"
+    done
+    return $pending
+}
+
+install_zipapp
+
+[ -r "$shim" ] || exit 0
+
+if [ "$1" = "--reclaim" ]; then
+    [ -n "$EGL_UMU_DISABLE" ] && { echo "EGL_UMU_DISABLE is set; not replacing runtimes" >&2; exit 1; }
+    for d in "$rt"/*/; do
+        d=${d%/}; n=$(basename "$d")
+        [ -f "$d/$stub_mark" ] && continue
+        runtime_name "$n" || continue
+        [ -e "$d/proton" ] || continue
+        mv -T "$d" "$rt/.egl-reclaim.$n" || continue
+        if make_stub "$n"; then
+            rm -rf -- "$rt/.egl-reclaim.$n"
+            echo "replaced $d with a umu stub"
+        else
+            mv -T "$rt/.egl-reclaim.$n" "$d"
+            echo "could not make a stub for $n; left it as it was" >&2
+        fi
+    done
+    exit 0
+fi
+
+if [ "$1" != "--watch" ]; then
+    sync_stubs
+    patch_all
+    exit 0
+fi
+
+pid=$2
+exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
+
+# Get the pinned build while the user is still browsing, so the first game
+# launch does not wait for it. The shim waits for this download if needed.
+pin=${EGL_PROTON_PIN:-$default_pin}
+[ -n "$PROTONPATH" ] && pin=UMU-Latest     # PROTONPATH is umu's to handle
+case "$pin" in
+    UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;
+    *) if [ -z "$EGL_UMU_DISABLE" ] && [ -x "$fetch" ]; then
+           "$fetch" "$pin" </dev/null >/dev/null 2>&1 &
+       fi ;;
+esac
+
+mkdir -p "$rt"
+# The launcher replaces the wrapper's process; give exec a moment so that
+# /proc/P/exe names the launcher binary rather than bash.
+case "$exe" in */bash|*/sh|'') sleep 0.5; exe=$(readlink "/proc/$pid/exe" 2>/dev/null) ;; esac
+case "$exe" in */bash|*/sh) exe= ;; esac
+sync_stubs "$exe"
+patch_all
+while kill -0 "$pid" 2>/dev/null; do
+    if command -v inotifywait >/dev/null 2>&1; then
+        # new runtimes, and pin-cache.json being rewritten with a new pin
+        inotifywait -qq -t 60 -e create -e moved_to -e close_write "$rt" 2>/dev/null
+    else
+        sleep 1
+    fi
+    sync_stubs "$exe"
+    # a runtime may be unpacking: poll quickly until it is patched
+    for ((i = 0; i < 1500; i++)); do
+        patch_all && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+done

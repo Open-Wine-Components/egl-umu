@@ -1,0 +1,188 @@
+#!/bin/bash
+# umu shim for the Epic Games Launcher.
+#
+# The launcher runs Windows games by calling this runtime's `proton` script
+# directly:   proton waitforexitandrun <game.exe> [args...]
+# This shim hands the launch to umu-run instead, so the game runs inside the
+# Steam Linux Runtime with the pinned Proton build (default
+# @EGL_DEFAULT_PIN@, downloaded from its GitHub release when it is missing).
+# The original script is kept next to this one as `proton.ge-orig`. In a stub
+# runtime (made by umu-proton-hook so the launcher does not download its
+# GE-Proton; marked by .egl-umu-stub) there is no original, and every launch
+# goes through umu.
+#
+# umu-run is /usr/bin/umu-run when that exists. Otherwise it is the
+# umu-launcher zipapp shipped with the epic-games-launcher package, which is
+# installed for each user in ~/.local/share/epicgameslauncher/zipapp/.
+#
+# Settings (in the environment the launcher is started with):
+#   EGL_UMU_DISABLE=1        use the launcher's bundled GE-Proton as before
+#   EGL_UMU_ZIPAPP=1         use the zipapp even when /usr/bin/umu-run exists
+#   EGL_PROTON_PIN=...       Proton for umu. Default: @EGL_DEFAULT_PIN@.
+#                            Accepts a umu keyword (UMU-Latest, UMU-Proton,
+#                            GE-Latest, GE-Proton), the name of a build in
+#                            Steam's compatibilitytools.d (e.g. GE-Proton11-12;
+#                            a UMU-Proton or GE-Proton release that is not
+#                            there is downloaded) or the absolute path of a
+#                            Proton directory. A build that is missing and
+#                            cannot be downloaded falls back to UMU-Latest.
+#   PROTONPATH=...           passed to umu-run exactly as given, for umu to
+#                            resolve (keyword, build name or path); takes
+#                            precedence over EGL_PROTON_PIN. Nothing is
+#                            downloaded or checked for it beyond what umu does.
+#   GAMEID=umu-...           force a umu game id (default: umu-<Epic app_id>)
+
+here=$(cd "$(dirname "$0")" && pwd)
+orig="$here/proton.ge-orig"
+hook=/usr/libexec/epic-games-launcher/umu-proton-hook
+fetch=/usr/libexec/epic-games-launcher/umu-proton-fetch
+default_pin=@EGL_DEFAULT_PIN@
+
+stub=
+[ -x "$orig" ] || stub=1
+
+# Desktop notification (the launcher shows nothing when a game fails to start)
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local bus="/run/user/$(id -u)/bus"
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    fi
+    timeout 5 notify-send -a "Epic Games Launcher" -i EpicGamesLauncher "$@" >/dev/null 2>&1 || true
+}
+
+verb=$1
+case "$verb" in
+    run|waitforexitandrun|runinprefix) ;;
+    *) # getcompatpath, destroyprefix, ...: the original Proton's business;
+       # a stub has none, so umu gets them
+       [ -z "$stub" ] && exec "$orig" "$@" ;;
+esac
+
+# Bring this copy of the shim and the user's umu zipapp in step with the
+# installed package, whichever way the launcher was started. If that replaced
+# this file, start over with the new one.
+if [ -z "$EGL_UMU_SHIM_FRESH" ] && [ -x "$hook" ]; then
+    before=$(cksum < "$0")
+    "$hook" </dev/null >/dev/null 2>&1
+    if [ "$(cksum < "$0")" != "$before" ]; then
+        EGL_UMU_SHIM_FRESH=1 exec "$0" "$@"
+    fi
+fi
+unset EGL_UMU_SHIM_FRESH
+
+# The launcher does not hand its own environment down to the games it starts,
+# so a setting that is not in our environment is read from the environment
+# the launcher (or whatever started it) was run with.
+launcher_env() {
+    local name=$1 val=${!1} pid=$PPID n
+    for n in 1 2 3 4 5 6; do
+        [ -z "$val" ] && [ -n "$pid" ] && [ "$pid" -gt 1 ] || break
+        val=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | sed -n "s/^$name=//p" | head -n1)
+        pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
+    done
+    printf '%s' "$val"
+}
+
+# what the last launch did, for troubleshooting
+note() {
+    local logdir="${XDG_CACHE_HOME:-$HOME/.cache}/com.epicgames.eglv2"
+    echo "egl-umu-shim: $1" >&2
+    mkdir -p "$logdir" 2>/dev/null && echo "$(date -Is) egl-umu-shim: $1" > "$logdir/umu-shim.log" 2>/dev/null
+}
+
+# umu-run: the system one, or the zipapp when there is no system one
+umu=/usr/bin/umu-run
+zipapp="${XDG_DATA_HOME:-$HOME/.local/share}/epicgameslauncher/zipapp/umu-run"
+if [ ! -x "$umu" ] || [ -n "$(launcher_env EGL_UMU_ZIPAPP)" ]; then
+    umu=$zipapp
+fi
+
+why=
+if [ -n "$(launcher_env EGL_UMU_DISABLE)" ]; then
+    why="EGL_UMU_DISABLE is set"
+elif [ ! -x "$umu" ]; then
+    why="no /usr/bin/umu-run and no zipapp at $zipapp"
+elif [ "$umu" = "$zipapp" ] && ! command -v python3 >/dev/null 2>&1; then
+    why="the umu zipapp needs python3"
+elif [ -z "$STEAM_COMPAT_DATA_PATH" ]; then
+    why="STEAM_COMPAT_DATA_PATH is not set"
+fi
+if [ -n "$why" ]; then
+    if [ -n "$stub" ]; then
+        note "cannot start the game: not using umu ($why), and $here is a umu stub with no Proton of its own"
+        notify "Could not start the game" "umu is not available ($why). This launcher's Proton is a umu stub; delete $here to let the launcher download its GE-Proton."
+        exit 1
+    fi
+    note "not using umu ($why); running the launcher's own Proton"
+    exec "$orig" "$@"
+fi
+shift
+
+# The launcher's layout is <compatdata>/<artifactId>/pfx. umu wants the parent
+# of pfx as WINEPREFIX and keeps using the existing pfx directory inside it.
+compatdata=${STEAM_COMPAT_DATA_PATH%/}
+codename=$(basename "$compatdata")
+
+# GAMEID is umu-<app_id>, where app_id is the Epic namespace of the game (the
+# first field of the launcher's namespace:itemId:artifactId id). Look it up in
+# the launcher's install records by artifact id; fall back to the
+# -epicsandboxid launch argument.
+if [ -z "$GAMEID" ]; then
+    appid=$(grep -F "\"artifactId\":\"$codename\"" "$here/../../../installations.jsonl" 2>/dev/null \
+            | tail -n1 | sed -n 's/.*"namespace":"\([^"]*\)".*/\1/p')
+    if [ -z "$appid" ]; then
+        for a in "$@"; do
+            case "$a" in -epicsandboxid=*) appid=${a#-epicsandboxid=} ;; esac
+        done
+    fi
+    [ -n "$appid" ] && GAMEID=umu-$appid
+fi
+
+export GAMEID=${GAMEID:-umu-default}
+export STORE=egs
+export WINEPREFIX=$compatdata
+
+# Proton for umu: PROTONPATH as given (umu resolves it), else
+# EGL_PROTON_PIN, else the default pin.
+fallback=
+pin=$(launcher_env PROTONPATH)
+src=PROTONPATH
+if [ -z "$pin" ]; then
+    pin=$(launcher_env EGL_PROTON_PIN)
+    src=EGL_PROTON_PIN
+    if [ -z "$pin" ]; then
+        pin=$default_pin
+        src=default
+    fi
+    case "$pin" in
+        UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;   # umu resolves these
+        *)  # a build name: umu looks it up in Steam's compatibilitytools.d.
+            # The fetcher finds it there, or downloads it (this waits for the
+            # download, or for one already running from the launcher's start).
+            tools="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+            if [ -x "$fetch" ] && found=$("$fetch" "$pin" 2>/dev/null) && [ -n "$found" ]; then
+                pin=$found
+            elif [ -x "$tools/$pin/proton" ]; then
+                :
+            elif [ -x "$tools/$pin-x86_64/proton" ]; then
+                pin=$pin-x86_64
+            else
+                fallback=" (wanted $pin: not installed and could not be downloaded)"
+                pin=UMU-Latest
+            fi ;;
+    esac
+fi
+export PROTONPATH=$pin
+export PROTON_VERB=$verb
+unset STEAM_COMPAT_DATA_PATH STEAM_COMPAT_CLIENT_INSTALL_PATH
+
+note "$umu PROTONPATH=$PROTONPATH [from $src]$fallback GAMEID=$GAMEID STORE=$STORE WINEPREFIX=$WINEPREFIX verb=$verb${stub:+ (stub runtime $(basename "$here"))}"
+if [ "$umu" = "$zipapp" ]; then
+    # -S keeps the system's site-packages out of the zipapp, which carries
+    # everything it needs. With them, a system that has cbor2 or xxhash makes
+    # umu 1.4.4 try a delta update for the *-Latest keywords, and that needs a
+    # compiled module (umu_delta) the zipapp does not have, so the launch dies.
+    exec python3 -S "$umu" "$@"
+fi
+exec "$umu" "$@"

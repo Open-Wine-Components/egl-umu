@@ -1,0 +1,844 @@
+#!/bin/bash
+# egl-umu: run the Epic Games Launcher's Windows games through umu-launcher
+# with UMU-Proton, for the launcher's .deb package or its AppImage.
+#
+# Quick start:
+#   chmod +x egl-umu
+#   ./egl-umu --umu-install                  # .deb: launcher in /usr/bin
+#   ./egl-umu --umu-install ~/Applications/EpicGamesLauncher-x86_64.AppImage
+# then start "Epic Games Launcher" from the app menu (or run egl-umu).
+#
+# What it does:
+#   - The launcher runs games as  <runtime>/proton waitforexitandrun game.exe
+#     with its own pinned GE-Proton. This script replaces that `proton` with
+#     itself (keeping the original as proton.ge-orig), and hands the launch to
+#     umu-run with GAMEID=umu-<Epic app id>, STORE=egs and the game's existing
+#     prefix.
+#   - The launcher does not need to download its GE-Proton: a small stub
+#     runtime under that name (just this script as `proton`) is put in place
+#     before it looks.
+#   - umu-run: /usr/bin/umu-run (or another one on the system) if there is
+#     one, else the umu-launcher zipapp, downloaded from its latest GitHub
+#     release into ~/.local/share/epicgameslauncher/zipapp/.
+#   - Proton: the latest UMU-Proton release. If that is not in
+#     ~/.local/share/Steam/compatibilitytools.d it is downloaded there (and
+#     checked against its SHA-512). Offline, the newest UMU-Proton found there
+#     is used.
+#
+# Settings (environment of the launcher, e.g. in ~/.config/egl-umu.conf as
+# NAME=value lines, or exported before starting it):
+#   PROTONPATH=...      Proton for umu, passed to umu-run exactly as given
+#                       (umu keyword such as UMU-Latest/GE-Proton, a build name
+#                       in compatibilitytools.d, or a path). Takes precedence.
+#   EGL_PROTON_PIN=...  a UMU-Proton-* or GE-Proton* release to use (downloaded
+#                       if missing), a umu keyword, or an absolute path
+#   EGL_UMU_ZIPAPP=1    use the zipapp even if umu-run is installed
+#   EGL_UMU_DISABLE=1   leave games to the launcher's own GE-Proton (stubs are
+#                       removed so it downloads the real one)
+#   EGL_LAUNCHER=PATH   the launcher binary or AppImage to run. Otherwise
+#                       /usr/bin/EpicGamesLauncher (.deb), else the newest
+#                       EpicGamesLauncher*.AppImage in the home folder,
+#                       Downloads, ~/Applications, ~/AppImages, ~/Desktop,
+#                       ~/.local/bin or /opt; else a file dialog asks (zenity,
+#                       kdialog, yad or Python tkinter), and the answer is
+#                       remembered in ~/.config/egl-umu.conf
+#   GAMEID=umu-...      force a umu game id
+#
+# Commands:
+#   egl-umu [launcher arguments]   start the launcher
+#   egl-umu --umu-install [PATH]   install this script, a menu entry and the
+#                                  link handler, and replace the launcher's
+#                                  downloaded GE-Proton with a stub; PATH = the
+#                                  AppImage (optional)
+#   egl-umu --umu-uninstall        undo --umu-install and restore the
+#                                  launcher's own Proton
+#   egl-umu --umu-status           show what is used
+#   egl-umu --umu-reclaim          replace GE-Proton runtimes the launcher
+#                                  downloaded with stubs (frees ~1.4 GB each)
+#
+# Logs: ~/.cache/com.epicgames.eglv2/umu-shim.log (last game launch) and
+#       ~/.cache/epicgameslauncher/egl-umu.log
+
+EGL_UMU_VERSION=1
+
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+cfgdir=${XDG_CONFIG_HOME:-$HOME/.config}
+cachedir=${XDG_CACHE_HOME:-$HOME/.cache}
+home_dir=$data/epicgameslauncher
+self_copy=$home_dir/egl-umu
+zip_dir=$home_dir/zipapp
+rt=$data/com.epicgames.eglv2/compat/runtime
+egl_data=$data/com.epicgames.eglv2
+tools=$data/Steam/compatibilitytools.d
+cache=$cachedir/epicgameslauncher
+logf=$cache/egl-umu.log
+conf=$cfgdir/egl-umu.conf
+desktop=$data/applications/epic-games-launcher.desktop
+stub_mark=.egl-umu-stub
+# used when nothing better is known (the launcher's built-in pin as of 0.126)
+fallback_runtime=GE-Proton10-34
+# used when the GitHub API cannot be reached to learn the latest zipapp
+zipapp_fallback_tag=1.4.4
+zipapp_fallback_sha256=eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851
+ua="egl-umu/$EGL_UMU_VERSION"
+
+mkdir -p "$cache" 2>/dev/null
+
+log() {
+    echo "egl-umu: $*" >&2
+    echo "$(date -Is) $*" >> "$logf" 2>/dev/null
+}
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local bus="/run/user/$(id -u)/bus"
+    if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "$bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    fi
+    timeout 5 notify-send -a "Epic Games Launcher" -i EpicGamesLauncher "$@" >/dev/null 2>&1 || true
+}
+
+# True when file $1 was modified less than $2 seconds ago.
+fresh() {
+    [ -f "$1" ] || return 1
+    local age=$(( $(date +%s) - $(stat -c %Y "$1") ))
+    [ "$age" -ge 0 ] && [ "$age" -lt "$2" ]
+}
+
+# Settings from ~/.config/egl-umu.conf (NAME=value; the environment wins).
+load_conf() {
+    [ -r "$conf" ] || return 0
+    local line name val
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        name=${line%%=*}; val=${line#*=}
+        case "$name" in
+            PROTONPATH|EGL_PROTON_PIN|EGL_UMU_ZIPAPP|EGL_UMU_DISABLE|EGL_LAUNCHER|GAMEID)
+                # the environment the launcher was started with wins
+                [ -z "$(launcher_env "$name")" ] && export "$name=$val" ;;
+        esac
+    done < "$conf"
+}
+
+conf_set() {
+    local name=$1 val=$2 tmp
+    [ "$(sed -n "s/^$name=//p" "$conf" 2>/dev/null | tail -n1)" = "$val" ] && return 0
+    mkdir -p "$cfgdir" || return 1
+    tmp=$(mktemp "$conf.XXXXXX") || return 1
+    [ -f "$conf" ] && grep -v "^$name=" "$conf" > "$tmp"
+    printf '%s=%s\n' "$name" "$val" >> "$tmp"
+    mv -f "$tmp" "$conf"
+}
+
+# Keeps ~/.local/share/epicgameslauncher/egl-umu in step with the copy being
+# run (the runtimes' `proton` files are copies of it).
+install_self() {
+    local self
+    self=$(readlink -f "$0")
+    [ "$self" = "$self_copy" ] && return 0
+    cmp -s "$self" "$self_copy" && return 0
+    mkdir -p "$home_dir" &&
+        install -m 0755 "$self" "$self_copy.new" &&
+        mv -f "$self_copy.new" "$self_copy"
+}
+
+# ---------------------------------------------------------------- downloads
+
+# GE-Proton / UMU-Proton release names
+proton_name_ok() {
+    case "$1" in
+        ''|.*|*[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+}
+
+# Finds or downloads the Proton build $1 into compatibilitytools.d; prints
+# the directory name to use as PROTONPATH.
+fetch_proton() {
+    local name=$1 base d repo stem s want part code rc have tmp top
+    proton_name_ok "$name" || { log "bad Proton build name '$name'"; return 1; }
+    base=${name%-x86_64}
+    installed_proton() {
+        for d in "$name" "$base" "$base-x86_64"; do
+            [ -x "$tools/$d/proton" ] && { echo "$d"; return 0; }
+        done
+        return 1
+    }
+    installed_proton && return 0
+    case "$base" in
+        UMU-Proton-*) repo=Open-Wine-Components/umu-proton ;;
+        GE-Proton*)   repo=GloriousEggroll/proton-ge-custom ;;
+        *) log "$name is not in $tools and is not a UMU-Proton or GE-Proton release"; return 1 ;;
+    esac
+    command -v curl >/dev/null 2>&1 || { log "curl is needed to download $base"; return 1; }
+    mkdir -p "$tools" "$cache/proton" || return 1
+    (
+        exec 9> "$cache/proton/$base.lock" || exit 1
+        flock 9
+        installed_proton >/dev/null && exit 0
+        url="https://github.com/$repo/releases/download/$base"
+        stem=
+        for s in "$base-x86_64" "$base"; do
+            if curl -fsSL --retry 3 --connect-timeout 20 -A "$ua" -o "$cache/proton/$s.sha512sum" "$url/$s.sha512sum" 2>/dev/null; then
+                stem=$s; break
+            fi
+            rm -f "$cache/proton/$s.sha512sum"
+        done
+        [ -n "$stem" ] || { log "no release $base found at https://github.com/$repo/releases (or no network)"; exit 1; }
+        want=$(awk 'NR == 1 { print $1 }' "$cache/proton/$stem.sha512sum")
+        case "$want" in *[!0-9a-f]*|'') log "unreadable checksum file for $stem"; exit 1 ;; esac
+        [ ${#want} -eq 128 ] || { log "unreadable checksum file for $stem"; exit 1; }
+        part=$cache/proton/$stem.tar.gz.part
+        log "downloading $url/$stem.tar.gz"
+        notify "Downloading $base" "Games will start once it is installed."
+        code=$(curl -fL --retry 3 --connect-timeout 20 -sS -C - -A "$ua" -w '%{http_code}' -o "$part" "$url/$stem.tar.gz")
+        rc=$?
+        if [ $rc -ne 0 ] && [ "$code" != 416 ]; then
+            log "download of $stem.tar.gz broke off (curl exit $rc, HTTP $code); the next attempt resumes it"
+            notify "Could not download $base" "See $logf"
+            exit 1
+        fi
+        have=$(sha512sum "$part" 2>/dev/null | awk '{ print $1 }')
+        if [ "$have" != "$want" ]; then
+            rm -f "$part"
+            log "$stem.tar.gz did not match its SHA-512; discarded it"
+            notify "Could not download $base" "See $logf"
+            exit 1
+        fi
+        tmp=$(mktemp -d "$tools/.egl-unpack.XXXXXX") || exit 1
+        trap 'rm -rf "$tmp"' EXIT
+        tar -xzf "$part" -C "$tmp" --no-same-owner || { log "could not unpack $stem.tar.gz"; exit 1; }
+        top=$(ls -A "$tmp")
+        if [ "$(printf '%s\n' "$top" | wc -l)" != 1 ] || [ ! -x "$tmp/$top/proton" ]; then
+            log "$stem.tar.gz does not contain a single Proton directory"; exit 1
+        fi
+        [ -e "$tools/$top" ] && { log "$tools/$top exists but has no proton script; leaving it alone"; exit 1; }
+        mv "$tmp/$top" "$tools/$top" || exit 1
+        rm -f "$part" "$cache/proton/$stem.sha512sum"
+        log "installed $tools/$top"
+        notify "$base is installed"
+    ) || return 1
+    installed_proton
+}
+
+# The newest UMU-Proton already in compatibilitytools.d
+newest_local_umu_proton() {
+    local d
+    for d in "$tools"/UMU-Proton-*/; do
+        [ -x "${d}proton" ] && basename "$d"
+    done | sed 's/-x86_64$//' | sort -V | tail -n1
+}
+
+# Name of the latest UMU-Proton release (checked at most every 6 hours).
+latest_umu_proton() {
+    local f=$cache/umu-proton-latest v
+    if ! fresh "$f" 21600; then
+        v=$(curl -fsSI --max-time 10 -A "$ua" https://github.com/Open-Wine-Components/umu-proton/releases/latest 2>/dev/null |
+            tr -d '\r' | sed -n 's|^[Ll]ocation: .*/releases/tag/||p' | tail -n1)
+        case "$v" in
+            UMU-Proton-*) proton_name_ok "$v" && echo "$v" > "$f" ;;
+        esac
+    fi
+    v=$(cat "$f" 2>/dev/null)
+    [ -n "$v" ] && { echo "$v"; return 0; }
+    newest_local_umu_proton
+}
+
+# The umu-run on the system, if any.
+system_umu() {
+    local u
+    for u in /usr/bin/umu-run /usr/local/bin/umu-run "$HOME/.local/bin/umu-run" "$(command -v umu-run 2>/dev/null)"; do
+        [ -n "$u" ] && [ -x "$u" ] && [ "$u" != "$zip_dir/umu-run" ] && { echo "$u"; return 0; }
+    done
+    return 1
+}
+
+# Installs (or updates, at most daily) the umu-launcher zipapp.
+fetch_umu() {
+    local force=$1
+    (
+        mkdir -p "$zip_dir" "$cache" || exit 1
+        exec 8> "$cache/umu-zipapp.lock" || exit 1
+        flock 8
+        have=$(cat "$zip_dir/VERSION" 2>/dev/null)
+        if [ -x "$zip_dir/umu-run" ] && [ -z "$force" ] && fresh "$cache/umu-zipapp-checked" 86400; then
+            exit 0
+        fi
+        command -v curl >/dev/null 2>&1 || { log "curl is needed to download umu-launcher"; exit 1; }
+        info=$(curl -fsSL --max-time 20 -A "$ua" -H 'Accept: application/vnd.github+json' \
+                 https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest 2>/dev/null |
+               python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+for a in d.get("assets", []):
+    if a.get("name", "").endswith("-zipapp.tar"):
+        dg = a.get("digest") or ""
+        print(d["tag_name"], a["browser_download_url"], dg[7:] if dg.startswith("sha256:") else "-")
+        break' 2>/dev/null)
+        read -r tag url sha <<< "$info"
+        if [ -z "$tag" ]; then
+            [ -x "$zip_dir/umu-run" ] && exit 0      # keep what we have
+            tag=$zipapp_fallback_tag
+            url=https://github.com/Open-Wine-Components/umu-launcher/releases/download/$tag/umu-launcher-$tag-zipapp.tar
+            sha=$zipapp_fallback_sha256
+        fi
+        touch "$cache/umu-zipapp-checked"
+        case "$tag" in ''|*[!A-Za-z0-9._-]*) log "unexpected umu-launcher release '$tag'"; exit 1 ;; esac
+        case "$url" in https://github.com/Open-Wine-Components/umu-launcher/*) ;; *) log "unexpected zipapp URL $url"; exit 1 ;; esac
+        [ "$tag" = "$have" ] && [ -x "$zip_dir/umu-run" ] && exit 0
+        [ "$sha" = - ] && [ "$tag" = "$zipapp_fallback_tag" ] && sha=$zipapp_fallback_sha256
+        case "$sha" in
+            *[!0-9a-f]*|'-'|'') log "no checksum published for umu-launcher $tag's zipapp; not installing it"; exit 1 ;;
+        esac
+        tar_f=$cache/umu-launcher-$tag-zipapp.tar
+        log "downloading umu-launcher $tag zipapp"
+        curl -fsSL --retry 3 --connect-timeout 20 -A "$ua" -o "$tar_f" "$url" || { log "could not download $url"; rm -f "$tar_f"; exit 1; }
+        if [ "$(sha256sum "$tar_f" | awk '{ print $1 }')" != "$sha" ]; then
+            rm -f "$tar_f"; log "umu-launcher $tag zipapp did not match its SHA-256; discarded it"; exit 1
+        fi
+        tmp=$(mktemp -d "$cache/.umu.XXXXXX") || exit 1
+        trap 'rm -rf "$tmp"' EXIT
+        tar -xf "$tar_f" -C "$tmp" --no-same-owner || { log "could not unpack $tar_f"; exit 1; }
+        run=$(find "$tmp" -type f -name umu-run | head -n1)
+        [ -n "$run" ] || { log "no umu-run in $tar_f"; exit 1; }
+        install -m 0755 "$run" "$zip_dir/umu-run.new" && mv -f "$zip_dir/umu-run.new" "$zip_dir/umu-run" || exit 1
+        [ -e "$zip_dir/umu_run.py" ] || ln -s umu-run "$zip_dir/umu_run.py"
+        echo "$tag" > "$zip_dir/VERSION"
+        rm -f "$tar_f"
+        log "installed umu-launcher $tag zipapp in $zip_dir"
+    )
+}
+
+# ---------------------------------------------------------------- runtimes
+
+runtime_name_ok() {
+    case "$1" in
+        GE-Proton[0-9]*) case "$1" in *[!A-Za-z0-9._-]*) return 1 ;; esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# The launcher binary among process $1 and its descendants (an AppImage
+# runs it from its mount point).
+launcher_exe() {
+    local p=$1 e c depth=0 queue
+    queue=$p
+    while [ -n "$queue" ] && [ $depth -lt 4 ]; do
+        local next=
+        for p in $queue; do
+            e=$(readlink "/proc/$p/exe" 2>/dev/null)
+            case "$(basename "$e")" in EpicGamesLauncher|egl-bin) echo "$e"; return 0 ;; esac
+            for c in $(cat /proc/"$p"/task/*/children 2>/dev/null); do next="$next $c"; done
+        done
+        queue=$next; depth=$((depth + 1))
+    done
+    return 1
+}
+
+# Runtime versions the launcher may want.
+wanted_runtimes() {
+    local exe=$1 v any=
+    v=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$rt/pin-cache.json" 2>/dev/null | head -n1)
+    runtime_name_ok "$v" && { echo "$v"; any=1; }
+    if [ -n "$exe" ] && [ -r "$exe" ]; then
+        v=$(grep -aoE -m1 'proton-ge-custom/releases/download/GE-Proton[0-9A-Za-z.-]+/' "$exe" 2>/dev/null | head -n1 | cut -d/ -f4)
+        runtime_name_ok "$v" && { echo "$v"; any=1; }
+    fi
+    runtime_name_ok "$EGL_PROTON_PIN" && echo "$EGL_PROTON_PIN"
+    [ -n "$any" ] || echo "$fallback_runtime"
+}
+
+make_stub() {
+    local name=$1 tmp
+    [ -e "$rt/$name" ] && return 0
+    [ -r "$self_copy" ] || return 1
+    mkdir -p "$rt" || return 1
+    tmp=$(mktemp -d "$rt/.egl-stub.XXXXXX") || return 1
+    install -m 0755 "$self_copy" "$tmp/proton" &&
+    printf '%s %s\n' "$(date +%s)" "$name" > "$tmp/version" &&
+    printf '"manifest"\n{\n  "version" "2"\n  "commandline" "/proton %%verb%%"\n}\n' > "$tmp/toolmanifest.vdf" &&
+    printf '"compatibilitytools"\n{\n  "compat_tools"\n  {\n    "%s"\n    {\n      "install_path" "."\n      "display_name" "%s (umu)"\n      "from_oslist" "windows"\n      "to_oslist" "linux"\n    }\n  }\n}\n' "$name" "$name" > "$tmp/compatibilitytool.vdf" &&
+    printf 'Stub made by egl-umu: games run through umu-run, so the launcher does\nnot need to download %s. Delete this directory (or set\nEGL_UMU_DISABLE=1) to let the launcher download the real build.\n' "$name" > "$tmp/$stub_mark" &&
+    chmod 0755 "$tmp" &&
+    mv -T "$tmp" "$rt/$name" 2>/dev/null && return 0
+    rm -rf -- "$tmp"
+    return 1
+}
+
+sync_stubs() {
+    local d n
+    if [ -n "$EGL_UMU_DISABLE" ]; then
+        for d in "$rt"/*/; do
+            [ -f "$d$stub_mark" ] && rm -rf -- "${d%/}"
+        done
+        return 0
+    fi
+    for n in $(wanted_runtimes "$1" | sort -u); do
+        make_stub "$n"
+    done
+}
+
+# Puts this script over every runtime's `proton`. Returns 1 while a runtime
+# is still being unpacked.
+patch_all() {
+    local d p s1 s2 pending=0
+    [ -r "$self_copy" ] || return 0
+    for d in "$rt"/*/; do
+        [ -d "$d" ] || continue
+        p="${d}proton"
+        if [ ! -f "$p" ] || [ ! -x "$p" ]; then pending=1; continue; fi
+        cmp -s "$self_copy" "$p" && continue
+        s1=$(stat -c %s "$p" 2>/dev/null); sleep 0.1; s2=$(stat -c %s "$p" 2>/dev/null)
+        if [ -z "$s1" ] || [ "$s1" != "$s2" ] || [ "$s1" = 0 ]; then pending=1; continue; fi
+        if ! grep -q 'egl-umu-shim' "$p"; then
+            mv -f "$p" "${d}proton.ge-orig" || continue
+        fi
+        install -m 0755 "$self_copy" "${d}proton.egl-new" && mv -f "${d}proton.egl-new" "$p"
+    done
+    return $pending
+}
+
+sync_runtimes() {
+    sync_stubs "$1"
+    patch_all
+}
+
+watch() {
+    local pid=$1 exe= i
+    mkdir -p "$rt"
+    sync_runtimes ""
+    while kill -0 "$pid" 2>/dev/null; do
+        [ -z "$exe" ] && exe=$(launcher_exe "$pid")
+        if command -v inotifywait >/dev/null 2>&1; then
+            inotifywait -qq -t 30 -e create -e moved_to -e close_write "$rt" 2>/dev/null
+        else
+            sleep 1
+        fi
+        sync_stubs "$exe"
+        for ((i = 0; i < 1500; i++)); do
+            patch_all && break
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+    done
+}
+
+# ---------------------------------------------------------------- the shim
+
+# The launcher may not pass its environment to games: a setting missing from
+# ours is read from the environment of the launcher (or whatever started it).
+launcher_env() {
+    local name=$1 val=${!1} pid=$PPID n
+    for n in 1 2 3 4 5 6 7 8; do
+        [ -z "$val" ] && [ -n "$pid" ] && [ "$pid" -gt 1 ] || break
+        val=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | sed -n "s/^$name=//p" | head -n1)
+        pid=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status" 2>/dev/null)
+    done
+    printf '%s' "$val"
+}
+
+shim_main() {
+    local here orig stub= verb why umu zipapp compatdata codename appid a pin src fallback= before
+    here=$(cd "$(dirname "$0")" && pwd)
+    orig=$here/proton.ge-orig
+    [ -x "$orig" ] || stub=1
+    local shimlog=$cachedir/com.epicgames.eglv2/umu-shim.log
+    note() {
+        echo "egl-umu-shim: $1" >&2
+        mkdir -p "$(dirname "$shimlog")" 2>/dev/null && echo "$(date -Is) egl-umu-shim: $1" > "$shimlog" 2>/dev/null
+    }
+
+    # An AppImage launcher may leave its own library paths in our environment.
+    if [ -n "$APPDIR" ] || [[ "$LD_LIBRARY_PATH" == *.mount_* ]]; then
+        unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES \
+              GIO_MODULE_DIR GSETTINGS_SCHEMA_DIR GTK_IM_MODULE_FILE GTK_PATH GST_PLUGIN_SCANNER \
+              GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH_1_0 \
+              GST_PLUGIN_SCANNER_1_0 PERLLIB GI_TYPELIB_PATH QT_PLUGIN_PATH APPDIR APPIMAGE ARGV0 OWD
+    fi
+
+    verb=$1
+    case "$verb" in
+        run|waitforexitandrun|runinprefix) ;;
+        *) [ -z "$stub" ] && exec "$orig" "$@" ;;
+    esac
+
+    # Bring this copy in step with the installed script, then the runtimes.
+    if [ -z "$EGL_UMU_SHIM_FRESH" ] && [ -r "$self_copy" ] && ! cmp -s "$self_copy" "$0"; then
+        install -m 0755 "$self_copy" "$0.egl-new" && mv -f "$0.egl-new" "$0" &&
+            EGL_UMU_SHIM_FRESH=1 exec "$0" "$@"
+    fi
+    unset EGL_UMU_SHIM_FRESH
+    sync_runtimes "" >/dev/null 2>&1
+
+    load_conf
+    umu=$(system_umu)
+    zipapp=$zip_dir/umu-run
+    if [ -z "$umu" ] || [ -n "$(launcher_env EGL_UMU_ZIPAPP)" ]; then
+        umu=$zipapp
+        [ -x "$umu" ] || fetch_umu force >/dev/null 2>&1
+    fi
+
+    why=
+    if [ -n "$(launcher_env EGL_UMU_DISABLE)" ]; then
+        why="EGL_UMU_DISABLE is set"
+    elif [ ! -x "$umu" ]; then
+        why="no umu-run on the system and the zipapp could not be downloaded to $zipapp"
+    elif [ "$umu" = "$zipapp" ] && ! command -v python3 >/dev/null 2>&1; then
+        why="the umu zipapp needs python3"
+    elif [ -z "$STEAM_COMPAT_DATA_PATH" ]; then
+        why="STEAM_COMPAT_DATA_PATH is not set"
+    fi
+    if [ -n "$why" ]; then
+        if [ -n "$stub" ]; then
+            note "cannot start the game: not using umu ($why), and $here is a umu stub with no Proton of its own"
+            notify "Could not start the game" "umu is not available ($why). Delete $here to let the launcher download its GE-Proton."
+            exit 1
+        fi
+        note "not using umu ($why); running the launcher's own Proton"
+        exec "$orig" "$@"
+    fi
+    shift
+
+    compatdata=${STEAM_COMPAT_DATA_PATH%/}
+    codename=$(basename "$compatdata")
+    if [ -z "$GAMEID" ]; then
+        appid=$(grep -F "\"artifactId\":\"$codename\"" "$here/../../../installations.jsonl" 2>/dev/null |
+                tail -n1 | sed -n 's/.*"namespace":"\([^"]*\)".*/\1/p')
+        if [ -z "$appid" ]; then
+            for a in "$@"; do
+                case "$a" in -epicsandboxid=*) appid=${a#-epicsandboxid=} ;; esac
+            done
+        fi
+        [ -n "$appid" ] && GAMEID=umu-$appid
+    fi
+    export GAMEID=${GAMEID:-umu-default}
+    export STORE=egs
+    export WINEPREFIX=$compatdata
+
+    pin=$(launcher_env PROTONPATH); src=PROTONPATH
+    if [ -z "$pin" ]; then
+        pin=$(launcher_env EGL_PROTON_PIN); src=EGL_PROTON_PIN
+        if [ -z "$pin" ]; then
+            pin=$(latest_umu_proton); src="latest UMU-Proton"
+        fi
+        case "$pin" in
+            UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;
+            '') fallback=" (latest UMU-Proton unknown and none installed)"; pin=UMU-Latest ;;
+            *)  if found=$(fetch_proton "$pin" 2>/dev/null) && [ -n "$found" ]; then
+                    pin=$found
+                elif found=$(newest_local_umu_proton) && [ -n "$found" ] && [ -x "$tools/$found/proton" -o -x "$tools/$found-x86_64/proton" ]; then
+                    [ -x "$tools/$found/proton" ] || found=$found-x86_64
+                    fallback=" (wanted $pin: could not be downloaded; using $found)"
+                    pin=$found
+                else
+                    fallback=" (wanted $pin: not installed and could not be downloaded)"
+                    pin=UMU-Latest
+                fi ;;
+        esac
+    fi
+    export PROTONPATH=$pin
+    export PROTON_VERB=$verb
+    unset STEAM_COMPAT_DATA_PATH STEAM_COMPAT_CLIENT_INSTALL_PATH
+
+    note "$umu PROTONPATH=$PROTONPATH [from $src]$fallback GAMEID=$GAMEID STORE=$STORE WINEPREFIX=$WINEPREFIX verb=$verb${stub:+ (stub runtime $(basename "$here"))}"
+    if [ "$umu" = "$zipapp" ]; then
+        # -S: keep system site-packages out of the zipapp (with cbor2/xxhash
+        # installed, umu 1.4.4 tries a delta update that the zipapp cannot do)
+        exec python3 -S "$umu" "$@"
+    fi
+    exec "$umu" "$@"
+}
+
+# ---------------------------------------------------------------- launcher
+
+find_launcher() {
+    local c
+    for c in "$EGL_LAUNCHER" "$(sed -n 's/^EGL_LAUNCHER=//p' "$conf" 2>/dev/null | tail -n1)"; do
+        [ -n "$c" ] && launcher_ok "$c" && { echo "$c"; return 0; }
+    done
+    if [ -x /usr/bin/EpicGamesLauncher ] && [ ! -e /usr/libexec/epic-games-launcher/umu-proton-shim ]; then
+        echo /usr/bin/EpicGamesLauncher; return 0
+    fi
+    # An AppImage in the home folder, Downloads and the usual AppImage
+    # folders (its self-update may have renamed it); the newest wins.
+    c=$(find "$HOME" "$HOME/Downloads" "$HOME/Applications" "$HOME/AppImages" "$HOME/.local/bin" \
+             "$HOME/Desktop" /opt -maxdepth 2 -type f -iname 'EpicGamesLauncher*.AppImage' \
+             -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)
+    [ -n "$c" ] && { echo "$c"; return 0; }
+    return 1
+}
+
+# True for an AppImage (ELF with the "AI" type 1/2 magic at offset 8) or
+# the launcher binary itself.
+launcher_ok() {
+    local f=$1 magic
+    [ -f "$f" ] || return 1
+    case "$(basename "$f")" in EpicGamesLauncher|egl-bin) [ -x "$f" ]; return ;; esac
+    magic=$(od -An -c -j 8 -N 3 "$f" 2>/dev/null | tr -d ' ')
+    case "$magic" in 'AI\002'|'AI\001'|'AI002'|'AI001') return 0 ;; esac
+    return 1
+}
+
+# Asks the user where the launcher is, with whatever dialog tool there is.
+# Prints the chosen path.
+pick_launcher() {
+    local title="Where is the Epic Games Launcher?" text f
+    text="The Epic Games Launcher was not found in /usr/bin, your home folder or Downloads. Select its AppImage (or the EpicGamesLauncher program)."
+    if [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
+        if command -v zenity >/dev/null 2>&1; then
+            zenity --info --title="$title" --text="$text" --no-wrap 2>/dev/null
+            f=$(zenity --file-selection --title="$title" --filename="$HOME/" \
+                       --file-filter='AppImage | *.AppImage *.appimage' --file-filter='All files | *' 2>/dev/null)
+        elif command -v kdialog >/dev/null 2>&1; then
+            kdialog --title "$title" --msgbox "$text" 2>/dev/null
+            f=$(kdialog --title "$title" --getopenfilename "$HOME" 'AppImage (*.AppImage *.appimage)|All files (*)' 2>/dev/null)
+        elif command -v yad >/dev/null 2>&1; then
+            f=$(yad --file --title="$title" --text="$text" --filename="$HOME/" 2>/dev/null)
+        elif command -v python3 >/dev/null 2>&1 && python3 -I -c 'import tkinter' 2>/dev/null; then
+            f=$(python3 -I - "$title" "$text" <<'PYEOF' 2>/dev/null
+import sys, os, tkinter
+from tkinter import filedialog, messagebox
+root = tkinter.Tk(); root.withdraw()
+messagebox.showinfo(sys.argv[1], sys.argv[2])
+p = filedialog.askopenfilename(title=sys.argv[1], initialdir=os.path.expanduser("~"),
+        filetypes=[("AppImage", "*.AppImage *.appimage"), ("All files", "*")])
+print(p or "")
+PYEOF
+)
+        fi
+    fi
+    if [ -z "$f" ] && [ -t 0 ] && [ -t 2 ]; then
+        printf '%s\n%s\nPath: ' "$title" "$text" >&2
+        IFS= read -r f
+        f=${f/#\~/$HOME}
+    fi
+    [ -n "$f" ] || return 1
+    f=$(readlink -f "$f")
+    if ! launcher_ok "$f"; then
+        log "$f is not an AppImage or the EpicGamesLauncher program"
+        notify "Not the Epic Games Launcher" "$f is not an AppImage or the EpicGamesLauncher program."
+        return 1
+    fi
+    echo "$f"
+}
+
+launch_main() {
+    if [ -e /usr/libexec/epic-games-launcher/umu-proton-shim ] && [ -z "$EGL_LAUNCHER" ]; then
+        log "the epic-games-launcher RPM already runs games through umu; starting it"
+        exec /usr/bin/EpicGamesLauncher "$@"
+    fi
+    load_conf
+    install_self
+    local launcher
+    if ! launcher=$(find_launcher) && ! launcher=$(pick_launcher); then
+        log "Epic Games Launcher not found. Install its .deb, or run: egl-umu --umu-install /path/to/EpicGamesLauncher.AppImage"
+        notify "Epic Games Launcher not found" "Run egl-umu --umu-install /path/to/the.AppImage"
+        exit 1
+    fi
+    case "$launcher" in /usr/bin/EpicGamesLauncher) ;; *) conf_set EGL_LAUNCHER "$launcher" ;; esac
+    case "$launcher" in
+        /usr/bin/EpicGamesLauncher) ;;
+        *) [ -x "$launcher" ] || chmod u+x "$launcher" 2>/dev/null ;;
+    esac
+    [ -x "$launcher" ] || { log "$launcher is not executable"; exit 1; }
+
+    # Get umu and the Proton build ready while the user browses.
+    if [ -z "$EGL_UMU_DISABLE" ]; then
+        setsid "$self_copy" --umu-prefetch </dev/null >/dev/null 2>&1 &
+    fi
+    setsid "$self_copy" --umu-watch $$ </dev/null >/dev/null 2>&1 &
+    exec "$launcher" "$@"
+}
+
+prefetch() {
+    load_conf
+    if [ -z "$(system_umu)" ] || [ -n "$EGL_UMU_ZIPAPP" ]; then
+        fetch_umu
+    fi
+    [ -n "$PROTONPATH" ] && return 0
+    local pin=${EGL_PROTON_PIN:-$(latest_umu_proton)}
+    case "$pin" in
+        ''|UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;
+        *) fetch_proton "$pin" >/dev/null ;;
+    esac
+}
+
+# ---------------------------------------------------------------- install
+
+restore_runtimes() {
+    local d
+    for d in "$rt"/*/; do
+        [ -d "$d" ] || continue
+        if [ -f "$d$stub_mark" ]; then
+            rm -rf -- "${d%/}"
+        elif [ -x "${d}proton.ge-orig" ] && grep -q 'egl-umu-shim' "${d}proton" 2>/dev/null; then
+            mv -f "${d}proton.ge-orig" "${d}proton"
+        fi
+    done
+}
+
+install_main() {
+    local appimage=$1 launcher icon_dir tmp
+    install_self || { echo "could not install to $self_copy" >&2; exit 1; }
+    if [ -n "$appimage" ]; then
+        appimage=$(readlink -f "$appimage")
+        [ -f "$appimage" ] || { echo "no such file: $1" >&2; exit 1; }
+        chmod u+x "$appimage"
+        conf_set EGL_LAUNCHER "$appimage"
+    fi
+    load_conf
+    if ! launcher=$(find_launcher) && ! launcher=$(pick_launcher); then
+        echo "Epic Games Launcher not found: install its .deb, or pass the AppImage: egl-umu --umu-install /path/to/EpicGamesLauncher.AppImage" >&2
+        exit 1
+    fi
+    echo "launcher: $launcher"
+    case "$launcher" in
+        /usr/bin/EpicGamesLauncher) ;;
+        *) chmod u+x "$launcher" 2>/dev/null; conf_set EGL_LAUNCHER "$launcher" ;;
+    esac
+
+    # command-line name
+    mkdir -p "$HOME/.local/bin"
+    if [ ! -e "$HOME/.local/bin/egl-umu" ] || [ -L "$HOME/.local/bin/egl-umu" ]; then
+        ln -sfn "$self_copy" "$HOME/.local/bin/egl-umu"
+    fi
+
+    # AppImage icon
+    case "$launcher" in
+        *.AppImage|*.appimage)
+            icon_dir=$data/icons/hicolor/256x256/apps
+            if [ ! -f "$icon_dir/EpicGamesLauncher.png" ] && tmp=$(mktemp -d); then
+                ( cd "$tmp" && "$launcher" --appimage-extract '*.png' >/dev/null 2>&1 &&
+                  "$launcher" --appimage-extract '.DirIcon' >/dev/null 2>&1 ) </dev/null
+                for f in "$tmp"/squashfs-root/.DirIcon "$tmp"/squashfs-root/*.png; do
+                    if [ -f "$f" ] && [ ! -L "$f" ]; then
+                        mkdir -p "$icon_dir" && cp "$f" "$icon_dir/EpicGamesLauncher.png"; break
+                    fi
+                done
+                rm -rf -- "$tmp"
+            fi ;;
+    esac
+
+    # Menu entry and com.epicgames.launcher:// handler. It has the .deb's
+    # desktop file name, so for the .deb it replaces that entry for this user.
+    mkdir -p "$(dirname "$desktop")"
+    cat > "$desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Epic Games Launcher
+Comment=Epic Games Launcher (games run through umu)
+Exec="$self_copy" %u
+Icon=EpicGamesLauncher
+Terminal=false
+Categories=Game;
+StartupWMClass=EpicGamesLauncher
+MimeType=x-scheme-handler/com.epicgames.launcher;
+X-EGL-UMU=true
+EOF
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$desktop")" >/dev/null 2>&1
+    command -v xdg-mime >/dev/null 2>&1 && xdg-mime default epic-games-launcher.desktop x-scheme-handler/com.epicgames.launcher 2>/dev/null
+    echo "menu entry: $desktop"
+
+    # The launcher's own GE-Proton is not needed: a stub replaces a downloaded
+    # one, and stands in for one it has not downloaded yet.
+    if [ -z "$EGL_UMU_DISABLE" ]; then
+        reclaim_runtimes
+    fi
+    sync_runtimes ""
+    if [ -z "$(system_umu)" ] || [ -n "$EGL_UMU_ZIPAPP" ]; then
+        echo "downloading the umu-launcher zipapp..."
+        fetch_umu force && echo "umu-run: $zip_dir/umu-run ($(cat "$zip_dir/VERSION" 2>/dev/null))"
+    else
+        echo "umu-run: $(system_umu)"
+    fi
+    local pin=${EGL_PROTON_PIN:-$(latest_umu_proton)}
+    if [ -n "$PROTONPATH" ]; then
+        echo "Proton: PROTONPATH=$PROTONPATH (left to umu)"
+    elif [ -n "$pin" ]; then
+        case "$pin" in
+            UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) echo "Proton: $pin (left to umu)" ;;
+            *) echo "Proton: $pin (downloading it if needed, ~500 MB)..."
+               fetch_proton "$pin" >/dev/null && echo "Proton: $tools/$(fetch_proton "$pin")" ;;
+        esac
+    fi
+    echo "done. Start \"Epic Games Launcher\" from the menu, or run: egl-umu"
+}
+
+uninstall_main() {
+    restore_runtimes
+    if grep -q '^X-EGL-UMU=true' "$desktop" 2>/dev/null; then
+        rm -f "$desktop"
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$desktop")" >/dev/null 2>&1
+    fi
+    [ -L "$HOME/.local/bin/egl-umu" ] && [ "$(readlink "$HOME/.local/bin/egl-umu")" = "$self_copy" ] && rm -f "$HOME/.local/bin/egl-umu"
+    rm -f "$self_copy"
+    echo "Removed the menu entry and restored the launcher's own Proton."
+    echo "Kept: $conf, $zip_dir and the Proton builds in $tools."
+}
+
+status_main() {
+    load_conf
+    local l u
+    l=$(find_launcher) || l="(not found)"
+    echo "launcher:    $l"
+    u=$(system_umu)
+    if [ -n "$u" ] && [ -z "$EGL_UMU_ZIPAPP" ]; then echo "umu-run:     $u"
+    else echo "umu-run:     $zip_dir/umu-run ($(cat "$zip_dir/VERSION" 2>/dev/null || echo not downloaded yet))"; fi
+    if [ -n "$PROTONPATH" ]; then echo "Proton:      PROTONPATH=$PROTONPATH"
+    elif [ -n "$EGL_PROTON_PIN" ]; then echo "Proton:      EGL_PROTON_PIN=$EGL_PROTON_PIN"
+    else echo "Proton:      latest UMU-Proton = $(latest_umu_proton) (installed: $(newest_local_umu_proton))"; fi
+    [ -n "$EGL_UMU_DISABLE" ] && echo "umu:         disabled (EGL_UMU_DISABLE)"
+    echo "runtimes:"
+    for d in "$rt"/*/; do
+        [ -d "$d" ] || continue
+        if [ -f "$d$stub_mark" ]; then echo "  $(basename "$d"): stub (umu)"
+        elif grep -q 'egl-umu-shim' "${d}proton" 2>/dev/null; then echo "  $(basename "$d"): downloaded, runs games through umu"
+        else echo "  $(basename "$d"): downloaded, not patched yet"; fi
+    done
+}
+
+reclaim_main() {
+    load_conf
+    [ -n "$EGL_UMU_DISABLE" ] && { echo "EGL_UMU_DISABLE is set; not replacing runtimes" >&2; exit 1; }
+    install_self
+    reclaim_runtimes
+}
+
+# Replaces GE-Proton runtimes the launcher downloaded with stubs.
+reclaim_runtimes() {
+    local d n
+    for d in "$rt"/*/; do
+        d=${d%/}; n=$(basename "$d")
+        [ -f "$d/$stub_mark" ] && continue
+        runtime_name_ok "$n" || continue
+        [ -e "$d/proton" ] || continue
+        mv -T "$d" "$rt/.egl-reclaim.$n" || continue
+        if make_stub "$n"; then
+            rm -rf -- "$rt/.egl-reclaim.$n"
+            echo "replaced $d with a umu stub"
+        else
+            mv -T "$rt/.egl-reclaim.$n" "$d"
+            echo "could not make a stub for $n; left it as it was" >&2
+        fi
+    done
+}
+
+# ---------------------------------------------------------------- main
+# (egl-umu-shim: marks this file as ours when it sits in a runtime)
+
+if [ "$(basename "$0")" = proton ]; then
+    shim_main "$@"
+    exit $?
+fi
+
+case "$1" in
+    --umu-install)   install_main "$2" ;;
+    --umu-uninstall) uninstall_main ;;
+    --umu-status)    status_main ;;
+    --umu-reclaim)   reclaim_main ;;
+    --umu-prefetch)  prefetch ;;
+    --umu-watch)     load_conf; watch "$2" ;;
+    --umu-sync)      load_conf; sync_runtimes "" ;;
+    --umu-help|-h|--help)
+        sed -n '2,/^EGL_UMU_VERSION/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+    *)               launch_main "$@" ;;
+esac

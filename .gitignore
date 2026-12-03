@@ -1,0 +1,5 @@
+# downloaded sources and build output
+*.deb
+*.rpm
+*.AppImage
+umu-launcher-*-zipapp.tar
