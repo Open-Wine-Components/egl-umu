@@ -12,7 +12,16 @@
 
 set -o pipefail
 
-tools="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+# Where umu looks for named Proton builds (umu's STEAM_COMPAT): under
+# UMU_FOLDERS_PATH if set; in a Flatpak, under the host's data directory
+# (umu shares it with Steam and the host); otherwise under XDG_DATA_HOME.
+if [ -n "$UMU_FOLDERS_PATH" ]; then
+    tools="$UMU_FOLDERS_PATH/Steam/compatibilitytools.d"
+elif [ "$container" = flatpak ] || [ -e /.flatpak-info ]; then
+    tools="${HOST_XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+else
+    tools="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+fi
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/epicgameslauncher/proton"
 logf="$cache/fetch.log"
 

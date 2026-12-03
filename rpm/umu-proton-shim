@@ -26,10 +26,17 @@
 #                            there is downloaded) or the absolute path of a
 #                            Proton directory. A build that is missing and
 #                            cannot be downloaded falls back to UMU-Latest.
-#   PROTONPATH=...           passed to umu-run exactly as given, for umu to
-#                            resolve (keyword, build name or path); takes
-#                            precedence over EGL_PROTON_PIN. Nothing is
-#                            downloaded or checked for it beyond what umu does.
+#   PROTONPATH=...           Proton for umu; takes precedence over
+#                            EGL_PROTON_PIN. A build name (GE-Proton11-16 or
+#                            GE-Proton11-16-x86_64, the suffix is optional) is
+#                            looked up in umu's and Steam's
+#                            compatibilitytools.d, Steam's steamapps/common
+#                            (also the Steam Flatpak's) and
+#                            /usr/share/steam/compatibilitytools.d, and umu
+#                            gets the path of the build found. Anything else
+#                            (a umu keyword, a path, a name not found) is
+#                            passed to umu-run as given. Nothing is
+#                            downloaded for it beyond what umu does.
 #   GAMEID=umu-...           force a umu game id (default: umu-<Epic app_id>)
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -140,15 +147,74 @@ if [ -z "$GAMEID" ]; then
 fi
 
 export GAMEID=${GAMEID:-umu-default}
+
+# umu decides where its runtime and Proton builds live from these; a game's
+# environment may not carry them, so take them from the launcher's.
+for v in UMU_FOLDERS_PATH HOST_XDG_DATA_HOME; do
+    val=$(launcher_env "$v")
+    [ -n "$val" ] && export "$v=$val"
+done
+if [ -z "$container" ] && [ -e /.flatpak-info ]; then
+    export container=flatpak
+fi
 export STORE=egs
 export WINEPREFIX=$compatdata
 
-# Proton for umu: PROTONPATH as given (umu resolves it), else
-# EGL_PROTON_PIN, else the default pin.
+# Folders a Proton build name is looked up in, in this order: where umu keeps
+# its builds (and downloads UMU-Proton to), then where Steam (native, or the
+# Steam Flatpak) and distribution packages install Proton builds.
+proton_dirs() {
+    local r
+    if [ -n "$UMU_FOLDERS_PATH" ]; then
+        echo "$UMU_FOLDERS_PATH/Steam/compatibilitytools.d"
+    elif [ "$container" = flatpak ]; then
+        echo "${HOST_XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+    fi
+    echo "${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
+    for r in "$HOME/.local/share/Steam" "$HOME/.steam/root" "$HOME/.steam/steam" \
+             "$HOME/.var/app/com.valvesoftware.Steam/data/Steam" \
+             "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+        echo "$r/compatibilitytools.d"
+        echo "$r/steamapps/common"
+    done
+    echo /usr/share/steam/compatibilitytools.d
+    echo /usr/local/share/steam/compatibilitytools.d
+}
+
+# find_proton NAME: prints the absolute path of the installed Proton build
+# NAME, with or without its -x86_64 suffix (GE-Proton11-16 finds
+# GE-Proton11-16-x86_64 and the other way round). The launcher's own runtimes
+# are skipped: their `proton` is this shim.
+find_proton() {
+    local name=$1 base=${1%-x86_64} dir d
+    case "$name" in ''|*/*|.|..) return 1 ;; esac
+    while IFS= read -r dir; do
+        for d in "$name" "$base" "$base-x86_64"; do
+            if [ -x "$dir/$d/proton" ] && [ ! -e "$dir/$d/.egl-umu-stub" ] \
+               && [ ! -e "$dir/$d/proton.ge-orig" ]; then
+                printf '%s\n' "$dir/$d"
+                return 0
+            fi
+        done
+    done < <(proton_dirs)
+    return 1
+}
+
+# Proton for umu: PROTONPATH, else EGL_PROTON_PIN, else the default pin.
 fallback=
 pin=$(launcher_env PROTONPATH)
 src=PROTONPATH
-if [ -z "$pin" ]; then
+if [ -n "$pin" ]; then
+    case "$pin" in
+        UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|*/*) ;;   # umu keywords and paths, as given
+        *)  # a build name: the installed build of that name wherever it is;
+            # when there is none, umu gets the name as given
+            if found=$(find_proton "$pin"); then
+                src="PROTONPATH=$pin"
+                pin=$found
+            fi ;;
+    esac
+else
     pin=$(launcher_env EGL_PROTON_PIN)
     src=EGL_PROTON_PIN
     if [ -z "$pin" ]; then
@@ -157,16 +223,13 @@ if [ -z "$pin" ]; then
     fi
     case "$pin" in
         UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;   # umu resolves these
-        *)  # a build name: umu looks it up in Steam's compatibilitytools.d.
-            # The fetcher finds it there, or downloads it (this waits for the
-            # download, or for one already running from the launcher's start).
-            tools="${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d"
-            if [ -x "$fetch" ] && found=$("$fetch" "$pin" 2>/dev/null) && [ -n "$found" ]; then
+        *)  # a build name: the installed build of that name, else the fetcher
+            # downloads it to umu's compatibilitytools.d (this waits for the
+            # download, or for one already running from the launcher's start)
+            if found=$(find_proton "$pin"); then
                 pin=$found
-            elif [ -x "$tools/$pin/proton" ]; then
-                :
-            elif [ -x "$tools/$pin-x86_64/proton" ]; then
-                pin=$pin-x86_64
+            elif [ -x "$fetch" ] && found=$("$fetch" "$pin" 2>/dev/null) && [ -n "$found" ]; then
+                pin=$found
             else
                 fallback=" (wanted $pin: not installed and could not be downloaded)"
                 pin=UMU-Latest

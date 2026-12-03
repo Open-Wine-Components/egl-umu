@@ -25,7 +25,7 @@
 
 Name:           epic-games-launcher
 Version:        0.126.0+gcd2ec5e
-Release:        3
+Release:        4
 Summary:        Epic Games Launcher
 # The launcher is proprietary. The bundled umu-launcher zipapp is GPL-3.0-only
 # and carries urllib3, six, truststore (MIT) and python-xlib (LGPL-2.1-or-later).
@@ -100,8 +100,10 @@ reachable as epic-games-launcher), a wrapper around %{_bindir}/egl-bin that
 makes Windows games run through umu-run (GAMEID=umu-<Epic app_id>, STORE=egs)
 with %{protonpin} instead of the launcher's pinned GE-Proton, downloading
 it from its GitHub release when it is not installed. Set EGL_PROTON_PIN to
-choose a different Proton for umu, or PROTONPATH, which is passed to umu-run
-as given and takes precedence over EGL_PROTON_PIN.
+choose a different Proton for umu, or PROTONPATH, which takes precedence
+over EGL_PROTON_PIN: a build name (e.g. GE-Proton11-16, with or without
+-x86_64) is looked up in umu's and Steam's Proton folders, and anything else
+is passed to umu-run as given.
 
 The launcher's own self-updater is disabled (EGL_DISABLE_SELF_UPDATE=1).
 Instead, the wrapper checks https://launcher.epicgames.com/ for a newer .deb
@@ -192,6 +194,17 @@ grep -q '^Exec=EpicGamesLauncher %u$' %{buildroot}%{_datadir}/applications/epic-
 %doc %{_datadir}/doc/epic-games-launcher/README.Debian
 
 %changelog
+* Thu Dec 03 2026 Local repackage <nobody@localhost> - 0.126.0+gcd2ec5e-4
+- A PROTONPATH build name (GE-Proton11-16 or GE-Proton11-16-x86_64, the
+  suffix is optional) is looked up in umu's compatibilitytools.d, Steam's
+  compatibilitytools.d and steamapps/common (native and Flatpak Steam) and
+  /usr/share/steam/compatibilitytools.d; umu gets the path of the build
+  found. Keywords, paths and names not found are passed on as given.
+- EGL_PROTON_PIN uses the same lookup before downloading
+- The shim and the fetcher follow UMU_FOLDERS_PATH, like umu does
+- The hook reads the launcher binary's built-in pin once instead of on
+  every poll
+
 * Wed Dec 02 2026 Local repackage <nobody@localhost> - 0.126.0+gcd2ec5e-3
 - Put a stub runtime (just the umu shim) in place of the GE-Proton build the
   launcher wants (its pin from Epic, its built-in pin, or a GE-Proton

@@ -20,7 +20,9 @@ their umu-protonfixes:
   zipapp, downloaded from its latest release (with its SHA-256 checked)
 - the launcher no longer needs to download its GE-Proton (~500 MB, 1.4 GB
   unpacked): a tiny stub runtime with that name is put in place first
-- `PROTONPATH` is honoured exactly as umu understands it
+- `PROTONPATH` can name a Proton build installed anywhere Steam or umu keep
+  them (`GE-Proton11-16`, with or without `-x86_64`); keywords and paths go
+  to umu as given
 
 This repository has two ways to set this up:
 
@@ -98,21 +100,21 @@ lines in `~/.config/egl-umu.conf` (the environment wins):
 
 | Setting | Effect |
 | --- | --- |
-| `PROTONPATH=...` | Proton for umu, passed to `umu-run` exactly as given: a umu keyword (`UMU-Latest`, `UMU-Proton`, `GE-Latest`, `GE-Proton`), a build name in `~/.local/share/Steam/compatibilitytools.d`, or a path. Takes precedence over everything else. Nothing is downloaded or checked for it beyond what umu itself does. |
+| `PROTONPATH=...` | Proton for umu; takes precedence over everything else. A build name (`GE-Proton11-16` or `GE-Proton11-16-x86_64`, the suffix is optional) is looked up in umu's and Steam's `compatibilitytools.d`, Steam's `steamapps/common` (native and Flatpak Steam) and `/usr/share/steam/compatibilitytools.d`, and umu gets the path of the build found. A umu keyword (`UMU-Latest`, `UMU-Proton`, `GE-Latest`, `GE-Proton`), a path, or a name that is not found is passed to `umu-run` as given. Nothing is downloaded for it beyond what umu itself does. |
 | `EGL_PROTON_PIN=...` | A specific `UMU-Proton-*` or `GE-Proton*` release (downloaded if missing), a umu keyword, or an absolute path. |
 | `EGL_UMU_ZIPAPP=1` | Use the zipapp even if `umu-run` is installed. |
 | `EGL_UMU_DISABLE=1` | Leave games to the launcher's own GE-Proton. The stubs are removed so that it downloads the real one. |
 | `EGL_LAUNCHER=PATH` | The launcher binary or AppImage to run. |
 | `GAMEID=umu-...` | Force a umu game id. |
+| `UMU_FOLDERS_PATH=...` | umu's own setting: where it keeps its runtime and Proton builds (`Steam/compatibilitytools.d` under it). UMU-Proton is downloaded there too. |
 
 Without `PROTONPATH` or `EGL_PROTON_PIN`, the latest UMU-Proton release is
 used (checked at most every 6 hours). When it cannot be downloaded, the newest
 UMU-Proton already installed is used.
 
-Note: a relative `PROTONPATH` is resolved by umu against
-`compatibilitytools.d` first, then against the game's folder (the launcher
-starts games there), not your shell's folder. Use a build name or an absolute
-or `~/` path.
+Note: a relative `PROTONPATH` such as `x/proton` is resolved by umu against
+the game's folder (the launcher starts games there), not your shell's
+folder. Use a build name or an absolute or `~/` path.
 
 ### Commands
 

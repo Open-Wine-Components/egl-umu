@@ -27,9 +27,15 @@
 #
 # Settings (environment of the launcher, e.g. in ~/.config/egl-umu.conf as
 # NAME=value lines, or exported before starting it):
-#   PROTONPATH=...      Proton for umu, passed to umu-run exactly as given
-#                       (umu keyword such as UMU-Latest/GE-Proton, a build name
-#                       in compatibilitytools.d, or a path). Takes precedence.
+#   PROTONPATH=...      Proton for umu; takes precedence. A build name
+#                       (GE-Proton11-16 or GE-Proton11-16-x86_64, the suffix
+#                       is optional) is looked up in umu's and Steam's
+#                       compatibilitytools.d, Steam's steamapps/common (also
+#                       the Steam Flatpak's) and
+#                       /usr/share/steam/compatibilitytools.d, and umu gets
+#                       the path of the build found. Anything else (a umu
+#                       keyword such as UMU-Latest/GE-Proton, a path, a name
+#                       not found) is passed to umu-run as given.
 #   EGL_PROTON_PIN=...  a UMU-Proton-* or GE-Proton* release to use (downloaded
 #                       if missing), a umu keyword, or an absolute path
 #   EGL_UMU_ZIPAPP=1    use the zipapp even if umu-run is installed
@@ -43,6 +49,8 @@
 #                       kdialog, yad or Python tkinter), and the answer is
 #                       remembered in ~/.config/egl-umu.conf
 #   GAMEID=umu-...      force a umu game id
+#   UMU_FOLDERS_PATH=.. where umu keeps its runtime and Proton builds (umu's
+#                       own setting); UMU-Proton is downloaded there too
 #
 # Commands:
 #   egl-umu [launcher arguments]   start the launcher
@@ -69,7 +77,13 @@ self_copy=$home_dir/egl-umu
 zip_dir=$home_dir/zipapp
 rt=$data/com.epicgames.eglv2/compat/runtime
 egl_data=$data/com.epicgames.eglv2
-tools=$data/Steam/compatibilitytools.d
+# Where umu looks for named Proton builds, and where they are downloaded to:
+# under UMU_FOLDERS_PATH when that is set (as umu does)
+set_tools() {
+    tools=$data/Steam/compatibilitytools.d
+    [ -n "$UMU_FOLDERS_PATH" ] && tools=$UMU_FOLDERS_PATH/Steam/compatibilitytools.d
+}
+set_tools
 cache=$cachedir/epicgameslauncher
 logf=$cache/egl-umu.log
 conf=$cfgdir/egl-umu.conf
@@ -113,11 +127,12 @@ load_conf() {
         case "$line" in ''|'#'*) continue ;; esac
         name=${line%%=*}; val=${line#*=}
         case "$name" in
-            PROTONPATH|EGL_PROTON_PIN|EGL_UMU_ZIPAPP|EGL_UMU_DISABLE|EGL_LAUNCHER|GAMEID)
+            PROTONPATH|EGL_PROTON_PIN|EGL_UMU_ZIPAPP|EGL_UMU_DISABLE|EGL_LAUNCHER|GAMEID|UMU_FOLDERS_PATH)
                 # the environment the launcher was started with wins
                 [ -z "$(launcher_env "$name")" ] && export "$name=$val" ;;
         esac
     done < "$conf"
+    set_tools
 }
 
 conf_set() {
@@ -226,6 +241,42 @@ newest_local_umu_proton() {
     for d in "$tools"/UMU-Proton-*/; do
         [ -x "${d}proton" ] && basename "$d"
     done | sed 's/-x86_64$//' | sort -V | tail -n1
+}
+
+# Folders a Proton build name is looked up in, in this order: where umu keeps
+# its builds (and UMU-Proton is downloaded to), then where Steam (native, or
+# the Steam Flatpak) and distribution packages install Proton builds.
+proton_dirs() {
+    local r
+    echo "$tools"
+    echo "$data/Steam/compatibilitytools.d"
+    for r in "$HOME/.local/share/Steam" "$HOME/.steam/root" "$HOME/.steam/steam" \
+             "$HOME/.var/app/com.valvesoftware.Steam/data/Steam" \
+             "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+        echo "$r/compatibilitytools.d"
+        echo "$r/steamapps/common"
+    done
+    echo /usr/share/steam/compatibilitytools.d
+    echo /usr/local/share/steam/compatibilitytools.d
+}
+
+# find_proton NAME: prints the absolute path of the installed Proton build
+# NAME, with or without its -x86_64 suffix (GE-Proton11-16 finds
+# GE-Proton11-16-x86_64 and the other way round). The launcher's own runtimes
+# are skipped: their `proton` is this script.
+find_proton() {
+    local name=$1 base=${1%-x86_64} dir d
+    case "$name" in ''|*/*|.|..) return 1 ;; esac
+    while IFS= read -r dir; do
+        for d in "$name" "$base" "$base-x86_64"; do
+            if [ -x "$dir/$d/proton" ] && [ ! -e "$dir/$d/$stub_mark" ] \
+               && [ ! -e "$dir/$d/proton.ge-orig" ]; then
+                printf '%s\n' "$dir/$d"
+                return 0
+            fi
+        done
+    done < <(proton_dirs)
+    return 1
 }
 
 # Name of the latest UMU-Proton release (checked at most every 6 hours).
@@ -470,6 +521,11 @@ shim_main() {
     sync_runtimes "" >/dev/null 2>&1
 
     load_conf
+    # umu decides where its runtime and Proton builds live from this; a game's
+    # environment may not carry it, so take it from the launcher's
+    a=$(launcher_env UMU_FOLDERS_PATH)
+    [ -n "$a" ] && export UMU_FOLDERS_PATH=$a
+    set_tools
     umu=$(system_umu)
     zipapp=$zip_dir/umu-run
     if [ -z "$umu" ] || [ -n "$(launcher_env EGL_UMU_ZIPAPP)" ]; then
@@ -515,7 +571,17 @@ shim_main() {
     export WINEPREFIX=$compatdata
 
     pin=$(launcher_env PROTONPATH); src=PROTONPATH
-    if [ -z "$pin" ]; then
+    if [ -n "$pin" ]; then
+        case "$pin" in
+            UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|*/*) ;;   # umu keywords and paths, as given
+            *)  # a build name: the installed build of that name wherever it
+                # is; when there is none, umu gets the name as given
+                if found=$(find_proton "$pin"); then
+                    src="PROTONPATH=$pin"
+                    pin=$found
+                fi ;;
+        esac
+    else
         pin=$(launcher_env EGL_PROTON_PIN); src=EGL_PROTON_PIN
         if [ -z "$pin" ]; then
             pin=$(latest_umu_proton); src="latest UMU-Proton"
@@ -523,7 +589,9 @@ shim_main() {
         case "$pin" in
             UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) ;;
             '') fallback=" (latest UMU-Proton unknown and none installed)"; pin=UMU-Latest ;;
-            *)  if found=$(fetch_proton "$pin" 2>/dev/null) && [ -n "$found" ]; then
+            *)  if found=$(find_proton "$pin"); then
+                    pin=$found
+                elif found=$(fetch_proton "$pin" 2>/dev/null) && [ -n "$found" ]; then
                     pin=$found
                 elif found=$(newest_local_umu_proton) && [ -n "$found" ] && [ -x "$tools/$found/proton" -o -x "$tools/$found-x86_64/proton" ]; then
                     [ -x "$tools/$found/proton" ] || found=$found-x86_64
@@ -752,15 +820,27 @@ EOF
     fi
     local pin=${EGL_PROTON_PIN:-$(latest_umu_proton)}
     if [ -n "$PROTONPATH" ]; then
-        echo "Proton: PROTONPATH=$PROTONPATH (left to umu)"
+        echo "Proton: PROTONPATH=$PROTONPATH -> $(proton_for "$PROTONPATH")"
     elif [ -n "$pin" ]; then
         case "$pin" in
             UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|/*) echo "Proton: $pin (left to umu)" ;;
-            *) echo "Proton: $pin (downloading it if needed, ~500 MB)..."
-               fetch_proton "$pin" >/dev/null && echo "Proton: $tools/$(fetch_proton "$pin")" ;;
+            *) if found=$(find_proton "$pin"); then
+                   echo "Proton: $found"
+               else
+                   echo "Proton: $pin (downloading it, ~500 MB)..."
+                   fetch_proton "$pin" >/dev/null && echo "Proton: $tools/$(fetch_proton "$pin")"
+               fi ;;
         esac
     fi
     echo "done. Start \"Epic Games Launcher\" from the menu, or run: egl-umu"
+}
+
+# What umu will be given for PROTONPATH (or a pin) $1, for messages
+proton_for() {
+    case "$1" in
+        UMU-Latest|UMU-Proton|GE-Latest|GE-Proton|*/*) echo "$1 (left to umu)" ;;
+        *) find_proton "$1" || echo "$1 (not found in any Proton folder)" ;;
+    esac
 }
 
 uninstall_main() {
@@ -783,8 +863,8 @@ status_main() {
     u=$(system_umu)
     if [ -n "$u" ] && [ -z "$EGL_UMU_ZIPAPP" ]; then echo "umu-run:     $u"
     else echo "umu-run:     $zip_dir/umu-run ($(cat "$zip_dir/VERSION" 2>/dev/null || echo not downloaded yet))"; fi
-    if [ -n "$PROTONPATH" ]; then echo "Proton:      PROTONPATH=$PROTONPATH"
-    elif [ -n "$EGL_PROTON_PIN" ]; then echo "Proton:      EGL_PROTON_PIN=$EGL_PROTON_PIN"
+    if [ -n "$PROTONPATH" ]; then echo "Proton:      PROTONPATH=$PROTONPATH -> $(proton_for "$PROTONPATH")"
+    elif [ -n "$EGL_PROTON_PIN" ]; then echo "Proton:      EGL_PROTON_PIN=$EGL_PROTON_PIN -> $(proton_for "$EGL_PROTON_PIN")"
     else echo "Proton:      latest UMU-Proton = $(latest_umu_proton) (installed: $(newest_local_umu_proton))"; fi
     [ -n "$EGL_UMU_DISABLE" ] && echo "umu:         disabled (EGL_UMU_DISABLE)"
     echo "runtimes:"

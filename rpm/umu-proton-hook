@@ -47,9 +47,14 @@ wanted_runtimes() {
     # its current pin, as last fetched from Epic
     v=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$rt/pin-cache.json" 2>/dev/null | head -n1)
     runtime_name "$v" && echo "$v"
-    # its built-in pin (used when it has no pin from Epic)
+    # its built-in pin (used when it has no pin from Epic); read from the
+    # running binary once, it is ~240 MB
     if [ -n "$exe" ] && [ -r "$exe" ]; then
-        v=$(grep -aoE -m1 'proton-ge-custom/releases/download/GE-Proton[0-9A-Za-z.-]+/' "$exe" 2>/dev/null | head -n1 | cut -d/ -f4)
+        if [ "$exe" != "$builtin_exe" ]; then
+            builtin_exe=$exe
+            builtin_pin=$(grep -aoE -m1 'proton-ge-custom/releases/download/GE-Proton[0-9A-Za-z.-]+/' "$exe" 2>/dev/null | head -n1 | cut -d/ -f4)
+        fi
+        v=$builtin_pin
     else
         v=$(cat "$builtin_pin_file" 2>/dev/null)
     fi
